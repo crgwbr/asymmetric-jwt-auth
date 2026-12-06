@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives.asymmetric.types import (
     PrivateKeyTypes,
     PublicKeyTypes,
 )
+from cryptography.hazmat.primitives.serialization import SSHPublicKeyTypes
 
 from .utils import long_to_base64
 
@@ -28,7 +29,7 @@ class PublicKey[PublicKeyType: rsa.RSAPublicKey | ed25519.Ed25519PublicKey]:
     _key: PublicKeyType
 
     @staticmethod
-    def from_cryptography_pubkey(pubkey: PublicKeyTypes) -> FacadePublicKey:
+    def from_cryptography_pubkey(pubkey: PublicKeyTypes | SSHPublicKeyTypes) -> FacadePublicKey:
         if isinstance(pubkey, rsa.RSAPublicKey):
             return RSAPublicKey(pubkey)
         if isinstance(pubkey, ed25519.Ed25519PublicKey):
