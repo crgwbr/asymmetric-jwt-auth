@@ -15,7 +15,7 @@ classifiers = [
     "License :: OSI Approved :: ISC License (ISCL)",
 ]
 dependencies = [
-    "cryptography (>=51.0.0)",
+    "cryptography (>=51.0.1)",
     "Django (>=5.2)",
     "PyJWT (>=2.15.1,<3)",
 ]
