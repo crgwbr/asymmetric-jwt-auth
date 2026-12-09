@@ -51,7 +51,7 @@ dev = [
     "sphinx-rtd-theme (>=3.1.0,<4)",
     "sphinx (>=8.2.3,<9)",
     "tox>=4.67.21",
-    "tox-uv>=1.37.11",
+    "tox-uv>=1.37.12",
 ]
 
 [tool.hatch.build.targets.wheel]
