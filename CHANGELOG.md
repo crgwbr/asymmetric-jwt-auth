@@ -1,3 +1,23 @@
+## v1.5.0 (2026-12-14)
+
+### Feat
+
+- accept ML-DSA-65 keys from trusted JWKS endpoints (#38805)
+- sign and verify tokens with ML-DSA-65 keys (#38805)
+- generate 3072-bit RSA keys by default (#38805)
+- add an optional expiry to stored public keys and JWKS endpoints (#38805)
+
+### Fix
+
+- address review (#38805)
+- address review (#38805)
+- **deps**: update dependency cryptography to >=51.0.1
+- **deps**: lock cryptography 51.0.0, past the minimum release age
+- **deps**: accept SSH public key types from cryptography 51
+- **deps**: update dependency cryptography to v51
+- reject JWTs whose time claim is not a number
+- treat malformed JWTs as unauthenticated in get_claimed_username
+
 ## v1.4.0 (2026-10-30)
 
 ### Feat
