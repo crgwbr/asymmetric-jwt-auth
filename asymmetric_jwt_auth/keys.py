@@ -193,7 +193,7 @@ class RSAPrivateKey(PrivateKey[rsa.RSAPrivateKey]):
     pubkey_cls = RSAPublicKey
 
     @classmethod
-    def generate(cls, size: int = 2048, public_exponent: int = 65537) -> "RSAPrivateKey":
+    def generate(cls, size: int = 3072, public_exponent: int = 65537) -> "RSAPrivateKey":
         """
         Generate an RSA private key.
         """

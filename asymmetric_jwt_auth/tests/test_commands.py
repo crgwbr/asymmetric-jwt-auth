@@ -14,8 +14,8 @@ class ManagementCommandTest(TestCase):
         self.assertIn("-----END PRIVATE KEY-----\n", out)
         self.assertIn("-----BEGIN PUBLIC KEY-----\n", out)
         self.assertIn("-----END PUBLIC KEY-----\n", out)
-        self.assertTrue(len(out) > 2000)
-        self.assertTrue(len(out) < 3000)
+        self.assertTrue(len(out) > 3000)
+        self.assertTrue(len(out) < 3500)
 
     def test_generate_new_ed25519_key(self):
         stdout = StringIO()
