@@ -2,6 +2,7 @@ from collections.abc import Iterable
 from typing import NamedTuple
 import functools
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import User
 from django.db.models import Q
@@ -23,18 +24,26 @@ class _Decoy(NamedTuple):
 
 
 @functools.cache
-def _generate_decoys() -> tuple[dict[int, _Decoy], _Decoy]:
+def _generate_decoys() -> tuple[dict[int, _Decoy], _Decoy, _Decoy | None]:
     """
     Public keys whose private halves are thrown away, so no token can ever verify against them: RSA keys by the
-    length in bytes of their signatures, and an Ed25519 key. They're generated once per process, before any request
-    needs them, because generating one while a request waits would show in that request's response time.
+    length in bytes of their signatures, an Ed25519 key, and an ML-DSA-65 key. They're generated once per process,
+    before any request needs them, because generating one while a request waits would show in that request's response
+    time.
+
+    There's no ML-DSA-65 decoy when ``cryptography``'s OpenSSL can't do ML-DSA. No ML-DSA-65 key can be loaded then,
+    so no user has one for the decoy to stand in for.
     """
     rsa_decoys: dict[int, _Decoy] = {}
     for size in _DECOY_RSA_KEY_SIZES:
         rsa_key = keys.RSAPrivateKey.generate(size=size).public_key
         rsa_decoys[size // 8] = _Decoy(rsa_key, rsa_key.as_pem)
     ed25519_key = keys.Ed25519PrivateKey.generate().public_key
-    return rsa_decoys, _Decoy(ed25519_key, ed25519_key.as_pem)
+    try:
+        mldsa65_key = keys.MLDSA65PrivateKey.generate().public_key
+    except UnsupportedAlgorithm:
+        return rsa_decoys, _Decoy(ed25519_key, ed25519_key.as_pem), None
+    return rsa_decoys, _Decoy(ed25519_key, ed25519_key.as_pem), _Decoy(mldsa65_key, mldsa65_key.as_pem)
 
 
 def _get_decoys(signature_length: int) -> list[_Decoy]:
@@ -47,9 +56,12 @@ def _get_decoys(signature_length: int) -> list[_Decoy]:
     signatures are as long as the token's, or the smallest when none are, which rejects it just as early. A real RSA
     key of the wrong size is swapped for this decoy (see :func:`_is_wrong_size`), so it costs the same.
     """
-    rsa_decoys, ed25519_decoy = _generate_decoys()
+    rsa_decoys, ed25519_decoy, mldsa65_decoy = _generate_decoys()
     smallest = rsa_decoys[_DECOY_RSA_KEY_SIZES[0] // 8]
-    return [rsa_decoys.get(signature_length, smallest), ed25519_decoy]
+    decoys = [rsa_decoys.get(signature_length, smallest), ed25519_decoy]
+    if mldsa65_decoy is not None:
+        decoys.append(mldsa65_decoy)
+    return decoys
 
 
 def _get_signature_length(untrusted_token: UntrustedToken) -> int:

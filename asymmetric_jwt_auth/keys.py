@@ -3,27 +3,30 @@ import hashlib
 import os
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa, rsa
 from cryptography.hazmat.primitives.asymmetric.types import (
     PrivateKeyTypes,
     PublicKeyTypes,
 )
 from cryptography.hazmat.primitives.serialization import SSHPublicKeyTypes
 
+from .algorithms import ML_DSA_65, akp_public_jwk
 from .utils import long_to_base64
 
-FacadePrivateKey = Union["RSAPrivateKey", "Ed25519PrivateKey"]
-FacadePublicKey = Union["RSAPublicKey", "Ed25519PublicKey"]
+FacadePrivateKey = Union["RSAPrivateKey", "Ed25519PrivateKey", "MLDSA65PrivateKey"]
+FacadePublicKey = Union["RSAPublicKey", "Ed25519PublicKey", "MLDSA65PublicKey"]
 
 #: JWT signing algorithms accepted for RSA keys, most preferred first
 RSA_ALGORITHMS = ("RS512", "RS384", "RS256")
 #: JWT signing algorithms accepted for Ed25519 keys
 ED25519_ALGORITHMS = ("EdDSA",)
+#: JWT signing algorithms accepted for ML-DSA-65 keys
+MLDSA65_ALGORITHMS = (ML_DSA_65,)
 #: Every JWT signing algorithm that some supported key type can verify
-SUPPORTED_ALGORITHMS = frozenset(RSA_ALGORITHMS + ED25519_ALGORITHMS)
+SUPPORTED_ALGORITHMS = frozenset(RSA_ALGORITHMS + ED25519_ALGORITHMS + MLDSA65_ALGORITHMS)
 
 
-class PublicKey[PublicKeyType: rsa.RSAPublicKey | ed25519.Ed25519PublicKey]:
+class PublicKey[PublicKeyType: rsa.RSAPublicKey | ed25519.Ed25519PublicKey | mldsa.MLDSA65PublicKey]:
     """Represents a public key"""
 
     _key: PublicKeyType
@@ -34,6 +37,8 @@ class PublicKey[PublicKeyType: rsa.RSAPublicKey | ed25519.Ed25519PublicKey]:
             return RSAPublicKey(pubkey)
         if isinstance(pubkey, ed25519.Ed25519PublicKey):
             return Ed25519PublicKey(pubkey)
+        if isinstance(pubkey, mldsa.MLDSA65PublicKey):
+            return MLDSA65PublicKey(pubkey)
         raise TypeError(f"Unknown key type: {pubkey}")
 
     @classmethod
@@ -139,7 +144,32 @@ class Ed25519PublicKey(PublicKey[ed25519.Ed25519PublicKey]):
         return list(ED25519_ALGORITHMS)
 
 
-class PrivateKey[PrivateKeyType: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey]:
+class MLDSA65PublicKey(PublicKey[mldsa.MLDSA65PublicKey]):
+    """
+    Represents an ML-DSA-65 public key. It loads from PEM only, since ``cryptography`` can't read or write ML-DSA-65
+    keys in OpenSSH format.
+    """
+
+    def __init__(self, key: mldsa.MLDSA65PublicKey):
+        self._key = key
+
+    @property
+    def as_jwk(self) -> dict[str, str]:
+        """
+        Return the public key as an RFC 9964 ``AKP`` JWK
+        """
+        return {
+            **akp_public_jwk(self._key),
+            "use": "sig",
+            "kid": self.fingerprint,
+        }
+
+    @property
+    def allowed_algorithms(self) -> list[str]:
+        return list(MLDSA65_ALGORITHMS)
+
+
+class PrivateKey[PrivateKeyType: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey | mldsa.MLDSA65PrivateKey]:
     """Represents a private key"""
 
     _key: PrivateKeyType
@@ -150,6 +180,8 @@ class PrivateKey[PrivateKeyType: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey]:
             return RSAPrivateKey(privkey)
         if isinstance(privkey, ed25519.Ed25519PrivateKey):
             return Ed25519PrivateKey(privkey)
+        if isinstance(privkey, mldsa.MLDSA65PrivateKey):
+            return MLDSA65PrivateKey(privkey)
         raise TypeError("Unknown key type")
 
     @classmethod
@@ -223,6 +255,28 @@ class Ed25519PrivateKey(PrivateKey[ed25519.Ed25519PrivateKey]):
         return cls(private)
 
     def __init__(self, key: ed25519.Ed25519PrivateKey):
+        self._key = key
+
+    @property
+    def public_key(self) -> FacadePublicKey:
+        public = self._key.public_key()
+        return self.pubkey_cls(public)
+
+
+class MLDSA65PrivateKey(PrivateKey[mldsa.MLDSA65PrivateKey]):
+    """Represents an ML-DSA-65 private key"""
+
+    pubkey_cls = MLDSA65PublicKey
+
+    @classmethod
+    def generate(cls) -> "MLDSA65PrivateKey":
+        """
+        Generate an ML-DSA-65 private key.
+        """
+        private = mldsa.MLDSA65PrivateKey.generate()
+        return cls(private)
+
+    def __init__(self, key: mldsa.MLDSA65PrivateKey):
         self._key = key
 
     @property

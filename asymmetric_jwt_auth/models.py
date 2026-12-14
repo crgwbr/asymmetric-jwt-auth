@@ -63,7 +63,7 @@ class PublicKey(models.Model):
     #: Key text in either PEM or OpenSSH format.
     key = models.TextField(
         _("Public Key"),
-        help_text=_("The user's RSA/Ed25519 public key"),
+        help_text=_("The user's public key: RSA/Ed25519 (PEM or OpenSSH) or ML-DSA-65 (PEM only)."),
         validators=[validate_public_key],
     )
 

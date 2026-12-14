@@ -5,11 +5,12 @@ import base64
 import json
 import time
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import connection
 from django.http import HttpRequest
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from freezegun import freeze_time
@@ -21,11 +22,14 @@ from ..keys import (
     Ed25519PrivateKey,
     FacadePrivateKey,
     FacadePublicKey,
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
     RSAPrivateKey,
     RSAPublicKey,
 )
 from ..middleware import JWTAuthMiddleware
 from ..models import JWKSEndpointTrust, PublicKey
+from ..repos import django as django_repos
 from ..tokens import Token, UntrustedToken
 
 
@@ -46,7 +50,9 @@ def forged_auth_header(username: str, alg: object, kid: str | None = None, signa
 
 
 def _describe_key(public_key: FacadePublicKey) -> str:
-    return f"RSA-{public_key.key_size}" if isinstance(public_key, RSAPublicKey) else "Ed25519"
+    if isinstance(public_key, RSAPublicKey):
+        return f"RSA-{public_key.key_size}"
+    return "ML-DSA-65" if isinstance(public_key, MLDSA65PublicKey) else "Ed25519"
 
 
 class BaseMiddlewareTest(TestCase):
@@ -106,9 +112,11 @@ class MiddlewareTest(BaseMiddlewareTest):
 
         self.key_ed25519 = Ed25519PrivateKey.generate()
         self.key_rsa = RSAPrivateKey.generate()
+        self.key_mldsa65 = MLDSA65PrivateKey.generate()
 
         self.user_key_ed25519 = PublicKey.objects.create(user=self.user, key=self.key_ed25519.public_key.as_pem.decode())
         self.user_key_rsa = PublicKey.objects.create(user=self.user, key=self.key_rsa.public_key.as_pem.decode())
+        self.user_key_mldsa65 = PublicKey.objects.create(user=self.user, key=self.key_mldsa65.public_key.as_pem.decode())
 
         self.next_middleware = mock.MagicMock()
         self.run_middleware = JWTAuthMiddleware(self.next_middleware)
@@ -192,21 +200,34 @@ class MiddlewareTest(BaseMiddlewareTest):
         self.assertEqual(repo.simulate_attempt_to_verify_token.call_args.args[0], "rusty")
 
     def test_forged_token_does_same_work_for_real_and_unknown_users(self) -> None:
-        for alg in ("RS256", "EdDSA"):
+        for alg in ("RS256", "EdDSA", "ML-DSA-65"):
             for kid in (None, "forged"):
                 with self.subTest(alg=alg, kid=kid):
                     real = self.run_counting_work(forged_auth_header(self.user.username, alg, kid))
                     unknown = self.run_counting_work(forged_auth_header("rusty", alg, kid))
                     self.assertEqual(real, unknown)
-                    self.assertEqual(real, (3, 1, 3))
+                    self.assertEqual(real, (3, 1, 4))
 
     def test_forged_token_does_same_work_for_user_with_one_key(self) -> None:
-        self.user_key_ed25519.delete()
-        for alg in ("RS256", "EdDSA"):
-            with self.subTest(alg=alg):
-                real = self.run_counting_work(forged_auth_header(self.user.username, alg))
-                unknown = self.run_counting_work(forged_auth_header("rusty", alg))
+        user_keys = (self.user_key_rsa, self.user_key_ed25519, self.user_key_mldsa65)
+        for kept_key in user_keys:
+            for user_key in user_keys:
+                PublicKey.objects.filter(pk=user_key.pk).update(user=self.user if user_key == kept_key else self.user2)
+            for alg in ("RS256", "EdDSA", "ML-DSA-65"):
+                with self.subTest(key=_describe_key(kept_key.get_key()), alg=alg):
+                    real = self.run_counting_work(forged_auth_header(self.user.username, alg))
+                    unknown = self.run_counting_work(forged_auth_header("rusty", alg))
+                    self.assertEqual(real, unknown)
+
+    def test_forged_ml_dsa_65_signature_is_checked_against_ml_dsa_65_keys_for_real_and_unknown_users(self) -> None:
+        for has_mldsa65_key in (True, False):
+            PublicKey.objects.filter(pk=self.user_key_mldsa65.pk).update(user=self.user if has_mldsa65_key else self.user2)
+            with self.subTest(has_mldsa65_key=has_mldsa65_key):
+                real = self.checked_keys(forged_auth_header(self.user.username, "ML-DSA-65", signature_length=3309))
+                unknown = self.checked_keys(forged_auth_header("rusty", "ML-DSA-65", signature_length=3309))
                 self.assertEqual(real, unknown)
+                # One ML-DSA-65 check for each repository: stored keys and JWKS
+                self.assertEqual(real, ["Ed25519", "ML-DSA-65", "ML-DSA-65", "RSA-2048"])
 
     def test_forged_rsa_signature_is_checked_against_same_size_keys_for_real_and_unknown_users(self) -> None:
         self.user_key_rsa.delete()
@@ -219,7 +240,7 @@ class MiddlewareTest(BaseMiddlewareTest):
                     self.assertEqual(real, unknown)
                     expected_size = 8 * signature_length if signature_length else 2048
                     # One RSA check for each repository: stored keys and JWKS
-                    self.assertEqual(real, ["Ed25519", f"RSA-{expected_size}", f"RSA-{expected_size}"])
+                    self.assertEqual(real, ["Ed25519", "ML-DSA-65", f"RSA-{expected_size}", f"RSA-{expected_size}"])
             user_key.delete()
 
     def test_authenticate_request_rsa_4096_valid(self) -> None:
@@ -275,6 +296,12 @@ class MiddlewareTest(BaseMiddlewareTest):
         self.assertNotLoggedIn(request)
         self.assertEqual(self.next_middleware.call_count, 1)
 
+    def test_authenticate_request_mldsa65_valid(self) -> None:
+        request = self.rfactory.get("/", HTTP_AUTHORIZATION=Token(self.user.username).create_auth_header(self.key_mldsa65))
+        self.run_middleware(request)
+        self.assertLoggedIn(request, self.user_key_mldsa65)
+        self.assertEqual(self.next_middleware.call_count, 1)
+
     def test_authenticate_request_ed25519_valid(self):
         header = Token(self.user.username).create_auth_header(self.key_ed25519)
         request = self.rfactory.get("/", HTTP_AUTHORIZATION=header)
@@ -309,7 +336,7 @@ class MiddlewareTest(BaseMiddlewareTest):
     def test_expired_key_is_refused(self) -> None:
         with freeze_time():
             PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now())
-            for private_key in (self.key_rsa, self.key_ed25519):
+            for private_key in (self.key_rsa, self.key_ed25519, self.key_mldsa65):
                 with self.subTest(key=_describe_key(private_key.public_key)):
                     request = self.rfactory.get("/", HTTP_AUTHORIZATION=Token(self.user.username).create_auth_header(private_key))
                     self.run_middleware(request)
@@ -328,12 +355,12 @@ class MiddlewareTest(BaseMiddlewareTest):
         # Two expired keys of one type, so checking a decoy in place of each would add a signature check
         PublicKey.objects.create(user=self.user, key=RSAPrivateKey.generate().public_key.as_pem.decode())
         PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now() - timedelta(minutes=1))
-        for private_key in (self.key_rsa, self.key_ed25519):
+        for private_key in (self.key_rsa, self.key_ed25519, self.key_mldsa65):
             with self.subTest(key=_describe_key(private_key.public_key)):
                 real = self.run_recording_work(Token(self.user.username).create_auth_header(private_key))
                 unknown = self.run_recording_work(Token("rusty").create_auth_header(private_key))
                 self.assertEqual(real, unknown)
-                self.assertEqual(real[0], (3, 1, 3))
+                self.assertEqual(real[0], (3, 1, 4))
 
     def test_key_that_expires_during_the_request_does_same_work_as_expired_key(self) -> None:
         # Two keys of one type, so checking a decoy in place of each would add a signature check
@@ -345,14 +372,14 @@ class MiddlewareTest(BaseMiddlewareTest):
                     frozen.tick(timedelta(seconds=2))
                 return execute(sql, params, many, context)
 
-            for private_key in (self.key_rsa, self.key_ed25519):
+            for private_key in (self.key_rsa, self.key_ed25519, self.key_mldsa65):
                 with self.subTest(key=_describe_key(private_key.public_key)):
                     PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now() + timedelta(seconds=1))
                     with connection.execute_wrapper(expire_during_key_query):
                         in_flight = self.run_recording_work(Token(self.user.username).create_auth_header(private_key))
                     already_expired = self.run_recording_work(Token(self.user.username).create_auth_header(private_key))
                     self.assertEqual(in_flight, already_expired)
-                    self.assertEqual(in_flight[0], (3, 1, 3))
+                    self.assertEqual(in_flight[0], (3, 1, 4))
         self.assertFalse(PublicKey.objects.filter(last_used_on__isnull=False).exists())
 
 
@@ -445,7 +472,7 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
                     real = self.run_counting_work(forged_auth_header(self.user.username, "RS256", kid))
                     unknown = self.run_counting_work(forged_auth_header("rusty", "RS256", kid))
                     self.assertEqual(real, unknown)
-                    self.assertEqual(real, (3, 1, 3))
+                    self.assertEqual(real, (3, 1, 4))
         self.assertEqual(mock_fetch_data.call_count, 1)
         mock_start_refresh.assert_not_called()
 
@@ -631,7 +658,7 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
             real = self.run_recording_work(Token(self.user.username).create_auth_header(self.key_rsa))
             unknown = self.run_recording_work(Token("rusty").create_auth_header(self.key_rsa))
         self.assertEqual(real, unknown)
-        self.assertEqual(real[0], (3, 1, 3))
+        self.assertEqual(real[0], (3, 1, 4))
         self.assertEqual(mock_fetch_data.call_count, 1)
         mock_start_refresh.assert_not_called()
 
@@ -656,3 +683,15 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
         request = self.rfactory.get("/", HTTP_AUTHORIZATION=Token(self.user.username).create_auth_header(private_key))
         self.run_middleware(request)
         return request
+
+
+class DecoyTest(SimpleTestCase):
+    def test_no_ml_dsa_65_decoy_when_openssl_cant_do_ml_dsa(self) -> None:
+        with (
+            mock.patch.object(django_repos, "_DECOY_RSA_KEY_SIZES", (2048,)),
+            mock.patch.object(MLDSA65PrivateKey, "generate", side_effect=UnsupportedAlgorithm("ML-DSA-65 is not supported by this backend.")),
+        ):
+            decoys = django_repos._generate_decoys.__wrapped__()
+            self.assertIsNone(decoys[2])
+            with mock.patch.object(django_repos, "_generate_decoys", return_value=decoys):
+                self.assertEqual([_describe_key(decoy.key) for decoy in django_repos._get_decoys(256)], ["RSA-2048", "Ed25519"])

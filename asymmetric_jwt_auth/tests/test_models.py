@@ -24,6 +24,9 @@ class ValidatePublicKeyTest(TestCase):
     def test_valid_ed25519_openssh(self):
         models.validate_public_key(data.OPENSSH_ED25519.decode())
 
+    def test_valid_mldsa65_pem(self) -> None:
+        models.validate_public_key(data.PEM_PUBLIC_MLDSA65.decode())
+
     def test_invalid_rsa_pem(self):
         with self.assertRaises(ValidationError):
             models.validate_public_key(data.PEM_PUBLIC_RSA_INVALID.decode())
@@ -62,6 +65,10 @@ class PublicKeyTest(TestCase):
         pub = models.PublicKey(user=self.user, key=data.OPENSSH_ED25519)
         pub.save()
         self.assertIsInstance(pub.get_key(), keys.Ed25519PublicKey)
+
+    def test_get_key_mldsa65(self) -> None:
+        pub = models.PublicKey.objects.create(user=self.user, key=data.PEM_PUBLIC_MLDSA65.decode())
+        self.assertIsInstance(pub.get_key(), keys.MLDSA65PublicKey)
 
     def test_get_loaded_key_rsa(self):
         pub = models.PublicKey(user=self.user, key=data.OPENSSH_RSA, comment="")
