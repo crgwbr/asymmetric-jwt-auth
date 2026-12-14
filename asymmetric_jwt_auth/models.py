@@ -75,6 +75,14 @@ class PublicKey(models.Model):
         blank=True,
     )
 
+    #: Date and time from which the key no longer authenticates requests. ``None`` means it never expires.
+    expires_on = models.DateTimeField(
+        _("Expires On"),
+        help_text=_("When this key stops authenticating requests. Leave blank for no expiration."),
+        null=True,
+        blank=True,
+    )
+
     #: Date and time that key was last used for authenticating a request.
     last_used_on = models.DateTimeField(_("Last Used On"), null=True, blank=True)
 
@@ -123,6 +131,14 @@ class JWKSEndpointTrust(models.Model):
     jwks_url = models.URLField(
         _("JSON Web Key Set (JWKS) URL"),
         help_text=_("e.g. https://dev-87evx9ru.auth0.com/.well-known/jwks.json"),
+    )
+
+    #: Date and time from which no key from this endpoint authenticates requests. ``None`` means it never expires.
+    expires_on = models.DateTimeField(
+        _("Expires On"),
+        help_text=_("When this endpoint's keys stop authenticating. Leave blank for no expiration."),
+        null=True,
+        blank=True,
     )
 
     #: Date and time that key was last used for authenticating a request.

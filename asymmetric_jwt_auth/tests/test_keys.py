@@ -110,6 +110,7 @@ class PrivateKeyTest(TestCase):
         private = keys.RSAPrivateKey.generate()
         self.assertIsInstance(private, keys.RSAPrivateKey)
         self.assertIsInstance(private.public_key, keys.RSAPublicKey)
+        self.assertEqual(private.public_key.key_size, 3072)
 
     def test_generate_ed25519(self):
         private = keys.Ed25519PrivateKey.generate()
