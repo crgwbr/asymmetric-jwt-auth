@@ -3,6 +3,8 @@ from io import StringIO
 from django.core.management import call_command
 from django.test import TestCase
 
+from ..keys import PublicKey, RSAPublicKey
+
 
 class ManagementCommandTest(TestCase):
     def test_generate_new_rsa_key(self):
@@ -14,8 +16,9 @@ class ManagementCommandTest(TestCase):
         self.assertIn("-----END PRIVATE KEY-----\n", out)
         self.assertIn("-----BEGIN PUBLIC KEY-----\n", out)
         self.assertIn("-----END PUBLIC KEY-----\n", out)
-        self.assertTrue(len(out) > 3000)
-        self.assertTrue(len(out) < 3500)
+        public_key = PublicKey.load_pem(out[out.index("-----BEGIN PUBLIC KEY-----") :].encode())
+        self.assertIsInstance(public_key, RSAPublicKey)
+        self.assertEqual(public_key.key_size, 3072)
 
     def test_generate_new_ed25519_key(self):
         stdout = StringIO()

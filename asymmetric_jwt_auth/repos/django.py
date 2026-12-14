@@ -61,10 +61,18 @@ def _get_signature_length(untrusted_token: UntrustedToken) -> int:
 
 def _unexpired() -> Q:
     """
-    Match the keys and endpoints whose ``expires_on`` hasn't passed. Expired rows are left out of the query rather than
-    skipped while checking, so a user whose key has expired gets the same decoy checks as a user who never had one.
+    Match the keys and endpoints that haven't expired. Leaving expired rows out of the query gives a user whose key has
+    expired the same decoy checks as a user who never had one.
     """
     return Q(expires_on__isnull=True) | Q(expires_on__gt=timezone.now())
+
+
+def _has_expired(row: models.PublicKey | models.JWKSEndpointTrust) -> bool:
+    """
+    Whether ``row`` has expired since the query that loaded it. A request can wait seconds on a JWKS download, so each
+    row is checked again just before its key is used.
+    """
+    return row.expires_on is not None and row.expires_on <= timezone.now()
 
 
 def _is_wrong_size(public_key: keys.FacadePublicKey, signature_length: int) -> bool:
@@ -125,6 +133,9 @@ class DjangoPublicKeyListRepository(BasePublicKeyRepository):
         decoys = _get_decoys(signature_length)
         key_types: set[type[keys.FacadePublicKey]] = set()
         for user_key in user_keys:
+            # Skipped rather than swapped for a decoy, so it costs the same as a row the query left out
+            if _has_expired(user_key):
+                continue
             public_key = user_key.get_key()
             key_types.add(type(public_key))
             if _is_wrong_size(public_key, signature_length):
@@ -183,6 +194,8 @@ class DjangoJWKSRepository(BasePublicKeyRepository):
                 # A key that can't verify the token's alg or signature length would reject it before any signature math
                 if not untrusted_token.has_supported_algorithm(public_key.allowed_algorithms) or _is_wrong_size(public_key, signature_length):
                     public_key = decoy_key
+            if _has_expired(jwks_endpoint):
+                public_key = decoy_key
             token = untrusted_token.verify(public_key=public_key)
             if token:
                 return token, jwks_endpoint

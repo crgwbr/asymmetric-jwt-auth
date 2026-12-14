@@ -80,10 +80,10 @@ You can set ``expires_on`` in the Django admin using the "Expires On" field on t
         expires_on=timezone.now() + timedelta(days=90),
     )
 
-Use a timezone-aware datetime, such as one from ``django.utils.timezone.now()``.
+Build ``expires_on`` from ``django.utils.timezone.now()``, as in the example above, so it matches your project's ``USE_TZ`` setting (timezone-aware when it's on, naive when it's off).
 
-Once ``expires_on`` is reached, a key no longer authenticates any request. For a JWKS endpoint, no key in that endpoint's key set authenticates requests for that user. A request signed with an expired key continues unauthenticated, the same as one signed with a key the server doesn't know.
+Expiration is a scheduled retirement, not an instant cut-off. The server checks once per request whether a key (or the JWKS endpoint it came from) has expired, just before using the key and after any wait on the database or a JWKS download. A key that has expired by then doesn't authenticate the request. A request that's already being checked at the moment the key expires may still succeed. To cut a key off immediately, delete it instead of setting ``expires_on``. For a JWKS endpoint, no key in that endpoint's key set authenticates requests for that user. A request signed with an expired key continues unauthenticated, the same as one signed with a key the server doesn't know.
 
 To rotate a key, add the new key and set the old key's ``expires_on`` to the time clients will have switched to the new one—both keys work until then. You can also clear ``expires_on`` to make a key work again with no end date, or set a later date to extend it.
 
-Expired keys aren't deleted. They stay in the database and the admin until you delete them. Because an expired key never authenticates a request, it never updates ``last_used_on``. Checking a token against an expired key takes the same work as checking it against a missing one, so response times don't show whether a user's key has expired.
+Expired keys aren't deleted. They stay in the database and the admin until you delete them. A request refused because its key has expired leaves ``last_used_on`` unchanged. A key or endpoint that's already expired when a request looks it up is checked the same way as a missing one, so response times don't show whether a user's key has expired.

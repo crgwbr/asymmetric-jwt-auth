@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import timedelta
 from unittest import mock
 import base64
@@ -63,6 +64,10 @@ class BaseMiddlewareTest(TestCase):
 
     def run_counting_work(self, header: str) -> tuple[int, int, int]:
         """Run the middleware, returning the number of DB queries, cache reads, and signature checks it made"""
+        return self.run_recording_work(header)[0]
+
+    def run_recording_work(self, header: str) -> tuple[tuple[int, int, int], list[str]]:
+        """Run the middleware, returning what run_counting_work counts and the fingerprint of each key it checked a signature against"""
         request = self.rfactory.get("/", HTTP_AUTHORIZATION=header)
         with (
             CaptureQueriesContext(connection) as queries,
@@ -71,7 +76,8 @@ class BaseMiddlewareTest(TestCase):
         ):
             self.run_middleware(request)
         self.assertNotLoggedIn(request)
-        return len(queries), counted_cache.get.call_count, counted_verify.call_count
+        checked = sorted(call.kwargs["public_key"].fingerprint for call in counted_verify.call_args_list)
+        return (len(queries), counted_cache.get.call_count, counted_verify.call_count), checked
 
     def checked_keys(self, header: str) -> list[str]:
         """Run the middleware, returning the type and size of each key it checked a signature against"""
@@ -324,15 +330,30 @@ class MiddlewareTest(BaseMiddlewareTest):
         PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now() - timedelta(minutes=1))
         for private_key in (self.key_rsa, self.key_ed25519):
             with self.subTest(key=_describe_key(private_key.public_key)):
-                real = Token(self.user.username).create_auth_header(private_key)
-                unknown = Token("rusty").create_auth_header(private_key)
-                self.assertEqual(self.run_counting_work(real), (3, 1, 3))
-                self.assertEqual(self.run_counting_work(unknown), (3, 1, 3))
-                self.assertEqual(self.checked_keys(real), self.checked_keys(unknown))
-                request = self.rfactory.get("/", HTTP_AUTHORIZATION=real)
-                with mock.patch.object(UntrustedToken, "verify", autospec=True, side_effect=UntrustedToken.verify) as verify:
-                    self.run_middleware(request)
-                self.assertNotIn(private_key.public_key.fingerprint, [call.kwargs["public_key"].fingerprint for call in verify.call_args_list])
+                real = self.run_recording_work(Token(self.user.username).create_auth_header(private_key))
+                unknown = self.run_recording_work(Token("rusty").create_auth_header(private_key))
+                self.assertEqual(real, unknown)
+                self.assertEqual(real[0], (3, 1, 3))
+
+    def test_key_that_expires_during_the_request_does_same_work_as_expired_key(self) -> None:
+        # Two keys of one type, so checking a decoy in place of each would add a signature check
+        PublicKey.objects.create(user=self.user, key=RSAPrivateKey.generate().public_key.as_pem.decode())
+        with freeze_time() as frozen:
+
+            def expire_during_key_query(execute: Callable[..., object], sql: str, params: object, many: bool, context: dict[str, object]) -> object:
+                if "asymmetric_jwt_auth_publickey" in sql:
+                    frozen.tick(timedelta(seconds=2))
+                return execute(sql, params, many, context)
+
+            for private_key in (self.key_rsa, self.key_ed25519):
+                with self.subTest(key=_describe_key(private_key.public_key)):
+                    PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now() + timedelta(seconds=1))
+                    with connection.execute_wrapper(expire_during_key_query):
+                        in_flight = self.run_recording_work(Token(self.user.username).create_auth_header(private_key))
+                    already_expired = self.run_recording_work(Token(self.user.username).create_auth_header(private_key))
+                    self.assertEqual(in_flight, already_expired)
+                    self.assertEqual(in_flight[0], (3, 1, 3))
+        self.assertFalse(PublicKey.objects.filter(last_used_on__isnull=False).exists())
 
 
 class MiddlewareJWKSTest(BaseMiddlewareTest):
@@ -606,18 +627,30 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
         endpoint = JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url)
         self.assertLoggedIn(self.authenticate(self.key_rsa))
         JWKSEndpointTrust.objects.filter(pk=endpoint.pk).update(expires_on=timezone.now() - timedelta(minutes=1))
-        real = Token(self.user.username).create_auth_header(self.key_rsa)
-        unknown = Token("rusty").create_auth_header(self.key_rsa)
         with mock.patch.object(jwks, "_queue_refresh") as mock_start_refresh:
-            self.assertEqual(self.run_counting_work(real), (3, 1, 3))
-            self.assertEqual(self.run_counting_work(unknown), (3, 1, 3))
-            self.assertEqual(self.checked_keys(real), self.checked_keys(unknown))
-            request = self.rfactory.get("/", HTTP_AUTHORIZATION=real)
-            with mock.patch.object(UntrustedToken, "verify", autospec=True, side_effect=UntrustedToken.verify) as verify:
-                self.run_middleware(request)
-        self.assertNotIn(self.key_rsa.public_key.fingerprint, [call.kwargs["public_key"].fingerprint for call in verify.call_args_list])
+            real = self.run_recording_work(Token(self.user.username).create_auth_header(self.key_rsa))
+            unknown = self.run_recording_work(Token("rusty").create_auth_header(self.key_rsa))
+        self.assertEqual(real, unknown)
+        self.assertEqual(real[0], (3, 1, 3))
         self.assertEqual(mock_fetch_data.call_count, 1)
         mock_start_refresh.assert_not_called()
+
+    @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
+    def test_endpoint_that_expires_during_the_request_is_refused(self, mock_fetch_data: mock.MagicMock) -> None:
+        with freeze_time() as frozen:
+
+            def fetch_after_expiry(jwks_url: str) -> dict[str, object]:
+                frozen.tick(timedelta(seconds=2))
+                return {"keys": [self.key_rsa.public_key.as_jwk]}
+
+            mock_fetch_data.side_effect = fetch_after_expiry
+            endpoint = JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url, expires_on=timezone.now() + timedelta(seconds=1))
+            real = self.run_recording_work(Token(self.user.username).create_auth_header(self.key_rsa))
+            unknown = self.run_recording_work(Token("rusty").create_auth_header(self.key_rsa))
+        self.assertEqual(real, unknown)
+        self.assertEqual(mock_fetch_data.call_count, 1)
+        endpoint.refresh_from_db()
+        self.assertIsNone(endpoint.last_used_on)
 
     def authenticate(self, private_key: FacadePrivateKey) -> HttpRequest:
         request = self.rfactory.get("/", HTTP_AUTHORIZATION=Token(self.user.username).create_auth_header(private_key))
