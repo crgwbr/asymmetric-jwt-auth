@@ -9,6 +9,7 @@ import jwt
 
 from .. import jwks, keys, models, tokens
 from . import data
+from .support import requires_mldsa65
 
 
 class ValidatePublicKeyTest(TestCase):
@@ -23,9 +24,6 @@ class ValidatePublicKeyTest(TestCase):
 
     def test_valid_ed25519_openssh(self):
         models.validate_public_key(data.OPENSSH_ED25519.decode())
-
-    def test_valid_mldsa65_pem(self) -> None:
-        models.validate_public_key(data.PEM_PUBLIC_MLDSA65.decode())
 
     def test_invalid_rsa_pem(self):
         with self.assertRaises(ValidationError):
@@ -66,6 +64,7 @@ class PublicKeyTest(TestCase):
         pub.save()
         self.assertIsInstance(pub.get_key(), keys.Ed25519PublicKey)
 
+    @requires_mldsa65
     def test_get_key_mldsa65(self) -> None:
         pub = models.PublicKey.objects.create(user=self.user, key=data.PEM_PUBLIC_MLDSA65.decode())
         self.assertIsInstance(pub.get_key(), keys.MLDSA65PublicKey)

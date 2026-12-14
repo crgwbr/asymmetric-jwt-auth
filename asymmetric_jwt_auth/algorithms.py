@@ -1,8 +1,9 @@
 """
-JWT signing algorithms that PyJWT doesn't ship yet.
+ML-DSA-65 JWT signatures (RFC 9964), which PyJWT doesn't ship yet.
 """
 
-from typing import Literal, overload
+from collections.abc import Mapping
+from typing import Any, Literal, overload
 import json
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
@@ -12,11 +13,12 @@ from cryptography.hazmat.primitives.asymmetric.types import (
     PrivateKeyTypes,
     PublicKeyTypes,
 )
-from jwt import PyJWT
+from jwt import PyJWS, PyJWT
 from jwt.algorithms import Algorithm
 from jwt.exceptions import InvalidKeyError
-from jwt.types import JWKDict
+from jwt.types import JWKDict, Options
 from jwt.utils import base64url_decode, base64url_encode
+import jwt
 
 #: JOSE name of the ML-DSA-65 signing algorithm (RFC 9964)
 ML_DSA_65 = "ML-DSA-65"
@@ -91,42 +93,90 @@ class MLDSA65Algorithm(Algorithm):
     @staticmethod
     def from_jwk(jwk: str | JWKDict) -> MLDSA65Key:
         """
-        :raises InvalidKeyError: if ``jwk`` isn't an ML-DSA-65 ``AKP`` key, or its ``priv`` seed doesn't belong to
-            its ``pub`` key.
+        :raises InvalidKeyError: if ``jwk`` isn't an ML-DSA-65 ``AKP`` key with unpadded base64url members, or its
+            ``priv`` seed doesn't belong to its ``pub`` key.
         """
         try:
             obj: object = json.loads(jwk) if isinstance(jwk, str) else jwk
         except ValueError:
             raise InvalidKeyError("Key is not valid JSON") from None
-        if not isinstance(obj, dict) or obj.get("kty") != AKP_KEY_TYPE or obj.get("alg") != ML_DSA_65:
-            raise InvalidKeyError("Not an ML-DSA-65 AKP key")
-        pub = obj.get("pub")
-        priv = obj.get("priv")
-        if not isinstance(pub, str) or not isinstance(priv, str | None):
-            raise InvalidKeyError("The pub and priv members must be strings")
+        if not isinstance(obj, dict):
+            raise InvalidKeyError("Key is not a JSON object")
+        public_key = read_akp_public_key(obj)
+        if "priv" not in obj:
+            return public_key
         try:
-            public_key = mldsa.MLDSA65PublicKey.from_public_bytes(base64url_decode(pub))
-            if priv is None:
-                return public_key
-            private_key = mldsa.MLDSA65PrivateKey.from_seed_bytes(base64url_decode(priv))
+            private_key = mldsa.MLDSA65PrivateKey.from_seed_bytes(_decode_member(obj, "priv"))
         except (ValueError, UnsupportedAlgorithm) as e:
-            raise InvalidKeyError(f"Invalid ML-DSA-65 key: {e}") from e
+            raise InvalidKeyError(f"Invalid ML-DSA-65 seed: {e}") from e
         # A pub member that doesn't match the seed could otherwise be published or trusted in place of the real key
         if private_key.public_key() != public_key:
             raise InvalidKeyError("The pub member doesn't belong to the priv seed")
         return private_key
 
 
-def _build_jwt_api() -> PyJWT:
-    api = PyJWT()
-    # PyJWT has no public way to add an algorithm to one instance
-    jws = api._jws
+def read_akp_public_key(jwk: Mapping[str, object]) -> mldsa.MLDSA65PublicKey:
+    """
+    The ML-DSA-65 public key of an RFC 9964 ``AKP`` JWK. Any ``priv`` member is ignored.
+
+    :raises InvalidKeyError: if ``jwk`` isn't an ML-DSA-65 ``AKP`` key, or its ``pub`` member isn't unpadded
+        base64url of one.
+    """
+    if jwk.get("kty") != AKP_KEY_TYPE or jwk.get("alg") != ML_DSA_65:
+        raise InvalidKeyError("Not an ML-DSA-65 AKP key")
+    try:
+        return mldsa.MLDSA65PublicKey.from_public_bytes(_decode_member(jwk, "pub"))
+    except (ValueError, UnsupportedAlgorithm) as e:
+        raise InvalidKeyError(f"Invalid ML-DSA-65 public key: {e}") from e
+
+
+def _decode_member(jwk: Mapping[str, object], name: str) -> bytes:
+    value = jwk.get(name)
+    if not isinstance(value, str):
+        raise InvalidKeyError(f"The {name} member must be a string")
+    decoded = base64url_decode(value)
+    # PyJWT's decoder skips stray characters and padding, so only the one exact spelling of each value is accepted
+    if base64url_encode(decoded).decode() != value:
+        raise InvalidKeyError(f"The {name} member isn't unpadded base64url")
+    return decoded
+
+
+def _build_mldsa65_jws() -> PyJWS:
+    jws = PyJWS()
+    # One that PyJWT ships itself isn't replaced
     if ML_DSA_65 not in jws.get_algorithms():
         jws.register_algorithm(ML_DSA_65, MLDSA65Algorithm())
-    return api
+    return jws
 
 
-#: Signs and verifies tokens in place of PyJWT's module-level functions. Registering ML-DSA-65 here, rather than with
-#: ``jwt.register_algorithm``, leaves the algorithms other code in the project accepts unchanged. An ML-DSA-65
-#: algorithm that PyJWT ships itself is used instead of this one.
-jwt_api = _build_jwt_api()
+#: Kept apart from PyJWT's module-level registry, so the algorithms other code in the project accepts don't change
+_mldsa65_jws = _build_mldsa65_jws()
+#: The registered-claim checks (``exp``, ``nbf``, ``aud`` and the rest) :func:`jwt.decode` makes, without its signature check
+_CLAIM_CHECKS: Options = {**PyJWT().options, "verify_signature": False}
+
+
+def encode_jwt(payload: dict[str, object], key: bytes, algorithm: str, headers: dict[str, str]) -> str:
+    """
+    Sign a JWT with :func:`jwt.encode`, or with ML-DSA-65, which PyJWT doesn't know.
+    """
+    if algorithm != ML_DSA_65:
+        return jwt.encode(payload=payload, key=key, algorithm=algorithm, headers=headers)
+    # The payload bytes jwt.encode would sign
+    payload_bytes = json.dumps(payload, separators=(",", ":")).encode()
+    return _mldsa65_jws.encode(payload_bytes, key=key, algorithm=algorithm, headers=headers)
+
+
+def decode_jwt(token: str, key: str, algorithms: list[str]) -> dict[str, Any]:
+    """
+    Verify and decode a JWT with :func:`jwt.decode`, given the algorithms of one key. For an ML-DSA-65 key, the
+    signature is checked here, then the registered claims exactly as :func:`jwt.decode` checks them.
+
+    :raises jwt.InvalidTokenError: if the token doesn't verify.
+    """
+    payload: dict[str, Any]
+    if ML_DSA_65 not in algorithms:
+        payload = jwt.decode(token, key=key, algorithms=algorithms)
+        return payload
+    _mldsa65_jws.decode_complete(token, key=key, algorithms=algorithms)
+    payload = jwt.decode(token, options=_CLAIM_CHECKS)
+    return payload

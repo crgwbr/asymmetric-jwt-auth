@@ -6,7 +6,7 @@ import time
 import jwt
 
 from . import get_setting, keys
-from .algorithms import jwt_api
+from .algorithms import decode_jwt, encode_jwt
 from .nonce import get_nonce_backend
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ class Token:
         headers = {
             "kid": kid,
         }
-        token = jwt_api.encode(
+        token = encode_jwt(
             payload=token_data,
             key=private_key.as_pem,
             algorithm=algorithm,
@@ -116,8 +116,8 @@ class UntrustedToken:
         Verify the validity of the given JWT using the given public key.
         """
         try:
-            token_data = jwt_api.decode(
-                jwt=self.token,
+            token_data = decode_jwt(
+                token=self.token,
                 key=public_key.as_pem.decode(),
                 algorithms=public_key.allowed_algorithms,
             )

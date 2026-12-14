@@ -169,3 +169,10 @@ RFC9964_MLDSA65_JWS = (
     "NwXngzEpbvDP2Y0fnrgqDpO3RR3gINaZLRmeG0WI4wWBMMfw8PHjpyV17C_1hmfRI-darbZcX7PD3N4Rw4lBACyk_wnOHBcAS-5c"
     "LZEzNmFmhc4iO4msz_seQ1N0drbB0NoUVWBmcY3pGC9TiY6f6Pn-FBUnQkuBhIyPtgAAAAAAAAAABgwVHCUv"
 )
+
+#: A public key whose type (OID 1.2.3.4) OpenSSL doesn't know, as an ML-DSA-65 key is to OpenSSL before 3.5
+PEM_PUBLIC_UNKNOWN_TYPE = b"""
+-----BEGIN PUBLIC KEY-----
+MA0wBQYDKgMEAwQAAQID
+-----END PUBLIC KEY-----
+"""

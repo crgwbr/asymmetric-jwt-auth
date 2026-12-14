@@ -158,12 +158,12 @@ class JWKSEndpointTrust(models.Model):
 
     def get_signing_key(self, untrusted_token: tokens.UntrustedToken) -> keys.FacadePublicKey:
         """
-        Get the key from this endpoint's key set whose ID matches the token's ``kid`` header.
+        Get the key from this endpoint's key set whose ID matches the token's ``kid`` header, preferring one that can
+        verify the token's ``alg`` when several share the ID.
 
         :raises PyJWKClientError: if no cached signing key matches.
         """
-        jwk = jwks.get_signing_key(self.jwks_url, untrusted_token.get_claimed_key_id())
-        return keys.PublicKey.from_cryptography_pubkey(jwk.key)
+        return jwks.get_public_key(self.jwks_url, untrusted_token.get_claimed_key_id(), untrusted_token.has_supported_algorithm)
 
     def update_last_used_datetime(self) -> None:
         self.last_used_on = timezone.now()

@@ -138,7 +138,27 @@ Clients sign requests the same way as with other keys. ``PrivateKey.load_pem_fro
         'Authorization': auth,
     })
 
-**Token size.** ML-DSA-65 tokens are much larger than RSA or Ed25519 tokens. The signature alone is 3,309 bytes. With the 3-character username ``svc``, the ``Authorization`` header measures 4,635 bytes with an ML-DSA-65 key, compared to 730 bytes with a 3072-bit RSA key and 304 bytes with an Ed25519 key. Header length grows with the username, so a signed token is about 4.5–5 KB. Before switching a client to ML-DSA-65, check the request header size limit on every server, reverse proxy, load balancer, and API gateway the ``Authorization`` header passes through. A server or proxy that refuses an oversized header typically rejects the request before Django sees it.
+**Private key format.** The ``cryptography`` library only reads ML-DSA-65 private keys in seed-only PKCS#8 PEM form (where the private key is stored as its 32-byte seed). Keys made by ``generate_key_pair`` or ``MLDSA65PrivateKey.generate`` are already in that form. However, OpenSSL 3.5 and later write ML-DSA private keys with both the seed and the expanded key by default, and ``PrivateKey.load_pem`` and ``PrivateKey.load_pem_from_file`` can't read those files. To generate a key with OpenSSL that this library can read, pass ``ml-dsa.output_formats=seed-only`` (see `OpenSSL's ML-DSA documentation <https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/>`_):
+
+.. code:: bash
+
+    openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out ml-dsa-65.privkey
+
+If OpenSSL already wrote a key in its default form, it still holds the seed, so you can convert it:
+
+.. code:: bash
+
+    openssl pkey -in old.privkey -provparam ml-dsa.output_formats=seed-only -out ml-dsa-65.privkey
+
+To get the public key from it:
+
+.. code:: bash
+
+    openssl pkey -in ml-dsa-65.privkey -pubout -out ml-dsa-65.pub
+
+This rule only applies to private keys. Public keys load in either case.
+
+**Token size.** A signed ML-DSA-65 token is about 4.5–5 KB, compared to well under 1 KB for RSA or Ed25519. Before switching a client to ML-DSA-65, check the request header size limit on every server, reverse proxy, load balancer, and API gateway the ``Authorization`` header passes through, because one that refuses an oversized header typically rejects the request before Django sees it.
 
 **JWKS.** The JWKS view publishes ML-DSA-65 keys listed in ``SIGNING_PUBLIC_KEYS`` as RFC 9964 ``AKP`` keys:
 
@@ -152,6 +172,6 @@ Clients sign requests the same way as with other keys. ``PrivateKey.load_pem_fro
         "kid": "c8f6f49d5dab4fa5a5815925a5143692af3c9ff24e3a12ae519d660c8b1970a3"
     }
 
-Here ``kid`` is the key's fingerprint (the SHA-256 of its PEM text in hex), the same as for RSA keys. A JWKS endpoint a user trusts can publish ML-DSA-65 keys in the same ``AKP`` form. ``AKP`` keys for other algorithms (such as ``ML-DSA-44`` or ``ML-DSA-87``), ``AKP`` keys that include their private ``priv`` member, and malformed keys are skipped, just like any other key the library can't use. Each ML-DSA-65 key adds about 2.7 KB to a JWKS response, so the default ``JWKS_MAX_RESPONSE_BYTES`` limit (1 MiB) still fits hundreds of them.
+Here ``kid`` is the key's fingerprint (the SHA-256 of its PEM text in hex, the same as for RSA keys), and each ML-DSA-65 key adds about 2.7 KB to a JWKS response, so the default ``JWKS_MAX_RESPONSE_BYTES`` limit (1 MiB) still fits hundreds of them. A JWKS endpoint a user trusts can publish ML-DSA-65 keys in the same ``AKP`` form, while ``AKP`` keys for other algorithms (such as ``ML-DSA-44`` or ``ML-DSA-87``), ``AKP`` keys that include their private ``priv`` member, and malformed keys are skipped like any other key the library can't use.
 
 .. _requests: http://www.python-requests.org/

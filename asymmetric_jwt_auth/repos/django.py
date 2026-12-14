@@ -27,23 +27,22 @@ class _Decoy(NamedTuple):
 def _generate_decoys() -> tuple[dict[int, _Decoy], _Decoy, _Decoy | None]:
     """
     Public keys whose private halves are thrown away, so no token can ever verify against them: RSA keys by the
-    length in bytes of their signatures, an Ed25519 key, and an ML-DSA-65 key. They're generated once per process,
-    before any request needs them, because generating one while a request waits would show in that request's response
-    time.
-
-    There's no ML-DSA-65 decoy when ``cryptography``'s OpenSSL can't do ML-DSA. No ML-DSA-65 key can be loaded then,
-    so no user has one for the decoy to stand in for.
+    length in bytes of their signatures, an Ed25519 key, and an ML-DSA-65 key unless OpenSSL can't do ML-DSA (then no
+    ML-DSA-65 key loads, so none needs a stand-in). They're generated once per process, before any request needs them,
+    because generating one while a request waits would show in that request's response time.
     """
     rsa_decoys: dict[int, _Decoy] = {}
     for size in _DECOY_RSA_KEY_SIZES:
         rsa_key = keys.RSAPrivateKey.generate(size=size).public_key
         rsa_decoys[size // 8] = _Decoy(rsa_key, rsa_key.as_pem)
     ed25519_key = keys.Ed25519PrivateKey.generate().public_key
+    mldsa65_decoy: _Decoy | None = None
     try:
         mldsa65_key = keys.MLDSA65PrivateKey.generate().public_key
+        mldsa65_decoy = _Decoy(mldsa65_key, mldsa65_key.as_pem)
     except UnsupportedAlgorithm:
-        return rsa_decoys, _Decoy(ed25519_key, ed25519_key.as_pem), None
-    return rsa_decoys, _Decoy(ed25519_key, ed25519_key.as_pem), _Decoy(mldsa65_key, mldsa65_key.as_pem)
+        pass
+    return rsa_decoys, _Decoy(ed25519_key, ed25519_key.as_pem), mldsa65_decoy
 
 
 def _get_decoys(signature_length: int) -> list[_Decoy]:
@@ -148,7 +147,11 @@ class DjangoPublicKeyListRepository(BasePublicKeyRepository):
             # Skipped rather than swapped for a decoy, so it costs the same as a row the query left out
             if _has_expired(user_key):
                 continue
-            public_key = user_key.get_key()
+            try:
+                public_key = user_key.get_key()
+            except UnsupportedAlgorithm:
+                # Such as an ML-DSA-65 key on a server whose OpenSSL can't do ML-DSA, so the user's other keys still work
+                continue
             key_types.add(type(public_key))
             if _is_wrong_size(public_key, signature_length):
                 public_key = decoys[0].key

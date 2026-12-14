@@ -7,6 +7,7 @@ from django.urls import reverse
 from .. import jwks
 from ..keys import PublicKey
 from . import data
+from .support import requires_mldsa65
 
 
 class JWKSViewTest(TestCase):
@@ -97,6 +98,7 @@ class JWKSViewTest(TestCase):
             },
         )
 
+    @requires_mldsa65
     @override_settings(
         ASYMMETRIC_JWT_AUTH={
             "SIGNING_PUBLIC_KEYS": [

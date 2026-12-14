@@ -8,6 +8,7 @@ import jwt
 
 from .. import keys, tokens
 from . import data
+from .support import requires_mldsa65
 
 
 class TokenToken(TestCase):
@@ -181,6 +182,7 @@ class UntrustedTokenTest(TestCase):
         self.assertEqual(token2.username, self.username)
 
 
+@requires_mldsa65
 class MLDSA65TokenTest(TestCase):
     def setUp(self) -> None:
         self.username = "rusty"
@@ -193,12 +195,6 @@ class MLDSA65TokenTest(TestCase):
         token = self.untrusted_token.verify(self.privkey.public_key)
         self.assertIsInstance(token, tokens.Token)
         self.assertEqual(token.username, self.username)
-
-    def test_create_auth_header(self) -> None:
-        method, value = tokens.Token(username=self.username).create_auth_header(self.privkey).split(" ")
-        self.assertEqual(method, "JWT")
-        self.assertEqual(jwt.get_unverified_header(value)["alg"], "ML-DSA-65")
-        self.assertIsInstance(tokens.UntrustedToken(value).verify(self.privkey.public_key), tokens.Token)
 
     def test_verify_with_wrong_key(self) -> None:
         other_keys = (

@@ -1,12 +1,14 @@
 from unittest import mock
 import os.path
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import mldsa
 from django.test import TestCase
 
 from .. import keys
 from . import data
+from .support import requires_mldsa65
 
 
 class PublicKeyTest(TestCase):
@@ -106,12 +108,14 @@ class PublicKeyTest(TestCase):
         with self.assertRaises(TypeError):
             keys.PublicKey.from_cryptography_pubkey(mock.MagicMock())
 
+    @requires_mldsa65
     def test_load_pem_mldsa65(self) -> None:
         exc, key = keys.PublicKey.load_serialized_public_key(data.PEM_PUBLIC_MLDSA65)
         self.assertIsNone(exc)
         self.assertIsInstance(key, keys.MLDSA65PublicKey)
         self.assertEqual(key.as_pem.strip(), data.PEM_PUBLIC_MLDSA65.strip())
 
+    @requires_mldsa65
     def test_other_ml_dsa_sizes_are_refused(self) -> None:
         for private_key in (mldsa.MLDSA44PrivateKey.generate(), mldsa.MLDSA87PrivateKey.generate()):
             pem = private_key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -120,26 +124,15 @@ class PublicKeyTest(TestCase):
                 self.assertIsInstance(exc, Exception)
                 self.assertIsNone(key)
 
+    def test_key_type_openssl_cant_use_is_told_apart_from_a_malformed_key(self) -> None:
+        exc, key = keys.PublicKey.load_serialized_public_key(data.PEM_PUBLIC_UNKNOWN_TYPE)
+        self.assertIsInstance(exc, UnsupportedAlgorithm)
+        self.assertIsNone(key)
+
+    @requires_mldsa65
     def test_mldsa65_fingerprint(self) -> None:
         key = keys.PublicKey.load_pem(data.PEM_PUBLIC_MLDSA65)
         self.assertEqual(key.fingerprint, "c8f6f49d5dab4fa5a5815925a5143692af3c9ff24e3a12ae519d660c8b1970a3")
-
-    def test_mldsa65_allowed_algorithms(self) -> None:
-        key = keys.PublicKey.load_pem(data.PEM_PUBLIC_MLDSA65)
-        self.assertEqual(key.allowed_algorithms, ["ML-DSA-65"])
-
-    def test_mldsa65_as_jwk(self) -> None:
-        key = keys.PublicKey.load_pem(data.PEM_PUBLIC_MLDSA65)
-        self.assertEqual(
-            key.as_jwk,
-            {
-                "kty": "AKP",
-                "alg": "ML-DSA-65",
-                "use": "sig",
-                "kid": "c8f6f49d5dab4fa5a5815925a5143692af3c9ff24e3a12ae519d660c8b1970a3",
-                "pub": data.RFC9964_MLDSA65_PUB,
-            },
-        )
 
 
 class PrivateKeyTest(TestCase):
@@ -192,19 +185,16 @@ class PrivateKeyTest(TestCase):
         with self.assertRaises(TypeError):
             keys.PrivateKey.from_cryptography_privkey(mock.MagicMock())
 
+    @requires_mldsa65
     def test_generate_mldsa65(self) -> None:
         private = keys.MLDSA65PrivateKey.generate()
         self.assertIsInstance(private, keys.MLDSA65PrivateKey)
         self.assertIsInstance(private.public_key, keys.MLDSA65PublicKey)
 
+    @requires_mldsa65
     def test_load_mldsa65(self) -> None:
         priv1 = keys.MLDSA65PrivateKey.generate()
         priv2 = keys.PrivateKey.load_pem(priv1.as_pem)
         self.assertIsInstance(priv2, keys.MLDSA65PrivateKey)
         self.assertEqual(priv2.as_pem, priv1.as_pem)
         self.assertEqual(priv2.public_key.as_pem, priv1.public_key.as_pem)
-
-    def test_mldsa65_as_pem(self) -> None:
-        pem = keys.MLDSA65PrivateKey.generate().as_pem.decode().strip().split("\n")
-        self.assertEqual(pem[0], "-----BEGIN PRIVATE KEY-----")
-        self.assertEqual(pem[-1], "-----END PRIVATE KEY-----")

@@ -2,6 +2,7 @@ from typing import Any, Union
 import hashlib
 import os
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa, rsa
 from cryptography.hazmat.primitives.asymmetric.types import (
@@ -60,14 +61,16 @@ class PublicKey[PublicKeyType: rsa.RSAPublicKey | ed25519.Ed25519PublicKey | mld
     @classmethod
     def load_serialized_public_key(cls, key: bytes) -> tuple[Exception | None, FacadePublicKey | None]:
         """
-        Load a PEM or openssh format public key
+        Load a PEM or openssh format public key. A key of a type ``cryptography``'s OpenSSL can't use, such as
+        ML-DSA-65 before OpenSSL 3.5, gives an ``UnsupportedAlgorithm`` exception rather than a parse error.
         """
-        exc = None
+        exc: Exception | None = None
         for loader in (cls.load_pem, cls.load_openssh):
             try:
                 return None, loader(key)
             except Exception as e:  # noqa: BLE001
-                exc = e
+                if not isinstance(exc, UnsupportedAlgorithm):
+                    exc = e
         return exc, None
 
     @property

@@ -10,6 +10,7 @@ from ..keys import (
     PublicKey,
     RSAPublicKey,
 )
+from .support import requires_mldsa65
 
 
 class ManagementCommandTest(TestCase):
@@ -38,6 +39,7 @@ class ManagementCommandTest(TestCase):
         self.assertTrue(len(out) > 200)
         self.assertTrue(len(out) < 300)
 
+    @requires_mldsa65
     def test_generate_new_mldsa65_key(self) -> None:
         stdout = StringIO()
         call_command("generate_key_pair", "--keytype", "ML-DSA-65", stdout=stdout)

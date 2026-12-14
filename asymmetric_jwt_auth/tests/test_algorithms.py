@@ -1,20 +1,29 @@
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import mldsa
 from django.test import SimpleTestCase
 from jwt.algorithms import Algorithm, get_default_algorithms
-from jwt.exceptions import InvalidAlgorithmError, InvalidKeyError
+from jwt.exceptions import InvalidKeyError, InvalidSignatureError, InvalidTokenError
 from jwt.utils import base64url_decode, base64url_encode
 import jwt
 
 from .. import algorithms, keys
 from . import data
+from .support import requires_mldsa65
 
 #: The seed of RFC 9964's example ML-DSA-65 key
 RFC9964_SEED = bytes(32)
+_BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
+def _with_stray_bits(value: str) -> str:
+    """``value`` with an unused low bit of its last character set, which decodes to the same bytes"""
+    return value[:-1] + _BASE64URL_ALPHABET[_BASE64URL_ALPHABET.index(value[-1]) + 1]
+
+
+@requires_mldsa65
 class MLDSA65AlgorithmTest(SimpleTestCase):
     def setUp(self) -> None:
         self.algorithm = algorithms.MLDSA65Algorithm()
@@ -38,11 +47,6 @@ class MLDSA65AlgorithmTest(SimpleTestCase):
         signing_input = f"{header}.{payload}".encode()
         self.assertTrue(self.algorithm.verify(signing_input, self.rfc_public_key, base64url_decode(signature)))
         self.assertFalse(self.algorithm.verify(signing_input + b"x", self.rfc_public_key, base64url_decode(signature)))
-
-    def test_jwt_api_verifies_rfc_example_jws(self) -> None:
-        pem = self.rfc_public_key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-        payload = algorithms.jwt_api._jws.decode(data.RFC9964_MLDSA65_JWS, key=pem, algorithms=["ML-DSA-65"])
-        self.assertEqual(payload.decode(), "It’s a dangerous business, Frodo, going out your door.")
 
     def test_sign_and_verify(self) -> None:
         signature = self.algorithm.sign(b"message", self.rfc_private_key)
@@ -79,6 +83,7 @@ class MLDSA65AlgorithmTest(SimpleTestCase):
 
     def test_from_jwk_rejects_malformed_keys(self) -> None:
         public_jwk = self.algorithm.to_jwk(self.rfc_public_key, as_dict=True)
+        private_jwk = self.algorithm.to_jwk(self.rfc_private_key, as_dict=True)
         malformed: list[object] = [
             "not json",
             "[]",
@@ -87,9 +92,14 @@ class MLDSA65AlgorithmTest(SimpleTestCase):
             {"kty": "AKP", "alg": "ML-DSA-65"},
             {**public_jwk, "pub": 5},
             {**public_jwk, "pub": public_jwk["pub"][:-8]},
+            {**public_jwk, "pub": public_jwk["pub"] + "="},
+            {**public_jwk, "pub": "." + public_jwk["pub"]},
+            {**public_jwk, "pub": _with_stray_bits(public_jwk["pub"])},
             {**public_jwk, "pub": "!"},
+            {**public_jwk, "priv": None},
             {**public_jwk, "priv": 5},
             {**public_jwk, "priv": "AAAA"},
+            {**private_jwk, "priv": private_jwk["priv"] + "="},
             # A seed whose public key isn't the pub member
             {**public_jwk, "priv": base64url_encode(b"\x01" * 32).decode()},
         ]
@@ -98,25 +108,74 @@ class MLDSA65AlgorithmTest(SimpleTestCase):
                 self.algorithm.from_jwk(jwk)
 
 
-class JWTAPITest(SimpleTestCase):
+class JWTTest(SimpleTestCase):
     def setUp(self) -> None:
-        self.private_key = keys.MLDSA65PrivateKey.generate()
+        self.ed25519_key = keys.Ed25519PrivateKey.generate()
+        self.payload: dict[str, object] = {"username": "rusty", "time": 1614974974, "nonce": "yVJ0MVWhqPQ"}
 
-    def test_encodes_and_decodes_ml_dsa_65(self) -> None:
-        token = algorithms.jwt_api.encode({"username": "rusty"}, key=self.private_key.as_pem, algorithm="ML-DSA-65")
-        self.assertEqual(jwt.get_unverified_header(token)["alg"], "ML-DSA-65")
-        decoded = algorithms.jwt_api.decode(token, key=self.private_key.public_key.as_pem, algorithms=["ML-DSA-65"])
-        self.assertEqual(decoded, {"username": "rusty"})
+    def test_other_algorithms_use_pyjwt(self) -> None:
+        token = algorithms.encode_jwt(self.payload, key=self.ed25519_key.as_pem, algorithm="EdDSA", headers={"kid": "a"})
+        self.assertEqual(token, jwt.encode(payload=self.payload, key=self.ed25519_key.as_pem, algorithm="EdDSA", headers={"kid": "a"}))
+        with mock.patch.object(algorithms.jwt, "decode", wraps=jwt.decode) as decode:
+            algorithms.decode_jwt(token, key=self.ed25519_key.public_key.as_pem.decode(), algorithms=["EdDSA"])
+        decode.assert_called_once_with(token, key=self.ed25519_key.public_key.as_pem.decode(), algorithms=["EdDSA"])
 
-    def test_leaves_pyjwt_module_functions_alone(self) -> None:
-        token = algorithms.jwt_api.encode({"username": "rusty"}, key=self.private_key.as_pem, algorithm="ML-DSA-65")
-        with self.assertRaises(InvalidAlgorithmError):
-            jwt.decode(token, key=self.private_key.public_key.as_pem, algorithms=["ML-DSA-65"])
-        with self.assertRaises(NotImplementedError):
-            jwt.encode({"username": "rusty"}, key=self.private_key.as_pem, algorithm="ML-DSA-65")
+    def test_leaves_pyjwt_global_algorithms_alone(self) -> None:
+        def global_algorithms() -> dict[str, Algorithm]:
+            registry = jwt.api_jws._jws_global_obj
+            return {name: registry.get_algorithm_by_name(name) for name in registry.get_algorithms()}
+
+        before = global_algorithms()
+        algorithms._build_mldsa65_jws()
+        self.assertEqual(global_algorithms(), before)
 
     def test_prefers_an_ml_dsa_65_algorithm_pyjwt_ships(self) -> None:
         upstream = mock.MagicMock(spec=Algorithm)
         with mock.patch("jwt.api_jws.get_default_algorithms", return_value={**get_default_algorithms(), "ML-DSA-65": upstream}):
-            api = algorithms._build_jwt_api()
-        self.assertIs(api._jws.get_algorithm_by_name("ML-DSA-65"), upstream)
+            jws = algorithms._build_mldsa65_jws()
+        self.assertIs(jws.get_algorithm_by_name("ML-DSA-65"), upstream)
+
+
+@requires_mldsa65
+class MLDSA65JWTTest(SimpleTestCase):
+    def setUp(self) -> None:
+        self.private_key = keys.MLDSA65PrivateKey.generate()
+        self.public_pem = self.private_key.public_key.as_pem.decode()
+        self.ed25519_key = keys.Ed25519PrivateKey.generate()
+
+    def encode(self, private_key: keys.FacadePrivateKey, payload: dict[str, object]) -> str:
+        return algorithms.encode_jwt(payload, key=private_key.as_pem, algorithm=private_key.public_key.allowed_algorithms[0], headers={})
+
+    def decode(self, private_key: keys.FacadePrivateKey, token: str) -> dict[str, object]:
+        public_key = private_key.public_key
+        return algorithms.decode_jwt(token, key=public_key.as_pem.decode(), algorithms=public_key.allowed_algorithms)
+
+    def test_round_trip(self) -> None:
+        payload: dict[str, object] = {"username": "rusty", "time": 1614974974}
+        token = self.encode(self.private_key, payload)
+        self.assertEqual(jwt.get_unverified_header(token), {"alg": "ML-DSA-65", "typ": "JWT"})
+        self.assertEqual(token.split(".")[1], self.encode(self.ed25519_key, payload).split(".")[1])
+        self.assertEqual(self.decode(self.private_key, token), payload)
+
+    def test_wrong_key_is_refused(self) -> None:
+        token = self.encode(keys.MLDSA65PrivateKey.generate(), {"username": "rusty"})
+        with self.assertRaises(InvalidSignatureError):
+            self.decode(self.private_key, token)
+
+    def test_registered_claims_are_checked_as_for_other_algorithms(self) -> None:
+        now = datetime.now(tz=UTC)
+        claim_sets: list[dict[str, object]] = [
+            {"exp": int((now - timedelta(minutes=1)).timestamp())},
+            {"nbf": int((now + timedelta(minutes=1)).timestamp())},
+            {"iat": "not a number"},
+            {"aud": "somebody"},
+        ]
+        for claims in claim_sets:
+            with self.subTest(claims=claims):
+                payload = {"username": "rusty", **claims}
+                with self.assertRaises(InvalidTokenError) as expected:
+                    self.decode(self.ed25519_key, self.encode(self.ed25519_key, payload))
+                with self.assertRaises(type(expected.exception)):
+                    self.decode(self.private_key, self.encode(self.private_key, payload))
+        future = int((now + timedelta(minutes=1)).timestamp())
+        self.assertEqual(self.decode(self.private_key, self.encode(self.private_key, {"exp": future})), {"exp": future})
