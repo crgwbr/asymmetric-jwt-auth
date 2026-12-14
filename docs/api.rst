@@ -12,11 +12,23 @@ Keys
    :members:
 .. autoclass:: Ed25519PublicKey
    :members:
+.. autoclass:: MLDSA65PublicKey
+   :members:
 .. autoclass:: PrivateKey
    :members:
 .. autoclass:: RSAPrivateKey
    :members:
 .. autoclass:: Ed25519PrivateKey
+   :members:
+.. autoclass:: MLDSA65PrivateKey
+   :members:
+
+
+Algorithms
+----------
+
+.. module:: asymmetric_jwt_auth.algorithms
+.. autoclass:: MLDSA65Algorithm
    :members:
 
 

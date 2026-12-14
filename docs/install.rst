@@ -6,6 +6,8 @@ Dependencies
 
 We don't re-implement JWT or RSA in this library. Instead we rely on the widely used `PyJWT <https://github.com/jpadilla/pyjwt>`_ and `cryptography <https://github.com/pyca/cryptography>`_ libraries as building blocks.. This library serves as a simple drop-in wrapper around those components.
 
+ML-DSA-65 support also comes from ``cryptography``, so no extra package is needed. It requires ``cryptography`` to be built against OpenSSL 3.5 or newer, BoringSSL, or AWS-LC. On an older OpenSSL, ML-DSA-65 keys can't be generated or loaded, but RSA and Ed25519 keys keep working and the middleware starts as usual.
+
 
 Django Server
 -------------

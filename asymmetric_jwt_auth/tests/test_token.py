@@ -8,6 +8,7 @@ import jwt
 
 from .. import keys, tokens
 from . import data
+from .support import requires_mldsa65
 
 
 class TokenToken(TestCase):
@@ -179,3 +180,33 @@ class UntrustedTokenTest(TestCase):
         token2 = self.untrusted_token.verify(self.privkey.public_key)
         self.assertIsInstance(token2, tokens.Token)
         self.assertEqual(token2.username, self.username)
+
+
+@requires_mldsa65
+class MLDSA65TokenTest(TestCase):
+    def setUp(self) -> None:
+        self.username = "rusty"
+        self.privkey = keys.MLDSA65PrivateKey.generate()
+        self.untrusted_token = tokens.UntrustedToken(tokens.Token(username=self.username).sign(self.privkey))
+
+    def test_sign_and_verify(self) -> None:
+        self.assertTrue(self.untrusted_token.has_supported_algorithm())
+        self.assertEqual(self.untrusted_token.get_claimed_key_id(), self.privkey.public_key.fingerprint)
+        token = self.untrusted_token.verify(self.privkey.public_key)
+        self.assertIsInstance(token, tokens.Token)
+        self.assertEqual(token.username, self.username)
+
+    def test_verify_with_wrong_key(self) -> None:
+        other_keys = (
+            keys.MLDSA65PrivateKey.generate().public_key,
+            keys.PublicKey.load_pem(data.PEM_PUBLIC_MLDSA65),
+            keys.Ed25519PrivateKey.generate().public_key,
+            keys.PublicKey.load_pem(data.PEM_PUBLIC_RSA),
+        )
+        for public_key in other_keys:
+            with self.subTest(key=type(public_key).__name__):
+                self.assertIsNone(self.untrusted_token.verify(public_key))
+
+    def test_ml_dsa_65_key_refuses_other_algorithms(self) -> None:
+        ed25519_token = tokens.UntrustedToken(tokens.Token(username=self.username).sign(keys.Ed25519PrivateKey.generate()))
+        self.assertIsNone(ed25519_token.verify(self.privkey.public_key))

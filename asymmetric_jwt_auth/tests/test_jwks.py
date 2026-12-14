@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -15,16 +15,25 @@ import time
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa
 from cryptography.x509.oid import NameOID
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import SimpleTestCase, TestCase, override_settings
 from freezegun import freeze_time
+from jwt import PyJWK
 from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError
+from jwt.utils import base64url_encode
 
 from .. import jwks
-from ..keys import RSAPrivateKey
+from ..algorithms import MLDSA65Algorithm
+from ..keys import MLDSA65PrivateKey, RSAPrivateKey
+from .support import requires_mldsa65
+
+
+def _alg_in(alg: str) -> Callable[[Collection[str]], bool]:
+    """Stands in for ``UntrustedToken.has_supported_algorithm`` of a token whose ``alg`` header is ``alg``"""
+    return lambda algorithms: alg in algorithms
 
 
 @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
@@ -118,6 +127,76 @@ class JWKSCacheTest(TestCase):
                 entry = cache.get(jwks._cache_key(self.jwks_url))
                 self.assertEqual(entry["fetched_at"], fetched_at)
                 self.assertEqual(jwks.get_signing_key(self.jwks_url, self.key.fingerprint).key_id, self.key.fingerprint)
+
+    def test_get_signing_key_returns_pyjwk(self, mock_fetch_data: mock.MagicMock) -> None:
+        mock_fetch_data.return_value = {"keys": [self.key.as_jwk]}
+        signing_key = jwks.get_signing_key(self.jwks_url, self.key.fingerprint)
+        self.assertIsInstance(signing_key, PyJWK)
+        self.assertEqual(signing_key.algorithm_name, "RS512")
+        self.assertEqual(jwks.get_public_key(self.jwks_url, self.key.fingerprint, _alg_in("RS256")).as_pem, self.key.as_pem)
+
+    @requires_mldsa65
+    def test_ml_dsa_65_keys(self, mock_fetch_data: mock.MagicMock) -> None:
+        mldsa65_key = MLDSA65PrivateKey.generate().public_key
+        ec_jwk = {
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "ec-key",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+        }
+        key_sets = {
+            "AKP only": [mldsa65_key.as_jwk],
+            "mixed": [ec_jwk, mldsa65_key.as_jwk, self.key.as_jwk],
+        }
+        for name, key_set in key_sets.items():
+            with self.subTest(key_set=name):
+                cache.clear()
+                jwks._signing_keys_by_url.clear()
+                mock_fetch_data.return_value = {"keys": key_set}
+                self.assertEqual(jwks.get_public_key(self.jwks_url, mldsa65_key.fingerprint, _alg_in("ML-DSA-65")).as_pem, mldsa65_key.as_pem)
+                # PyJWK can't hold an ML-DSA-65 key, so the released helper still doesn't find one
+                with self.assertRaises(PyJWKClientError):
+                    jwks.get_signing_key(self.jwks_url, mldsa65_key.fingerprint)
+        self.assertEqual(jwks.get_signing_key(self.jwks_url, self.key.fingerprint).key_id, self.key.fingerprint)
+
+    @requires_mldsa65
+    def test_key_sharing_an_id_with_another_type_isnt_hidden(self, mock_fetch_data: mock.MagicMock) -> None:
+        rsa_jwk = {**self.key.as_jwk, "kid": "shared"}
+        mldsa65_key = MLDSA65PrivateKey.generate().public_key
+        mldsa65_jwk = {**mldsa65_key.as_jwk, "kid": "shared"}
+        for key_set in ([mldsa65_jwk, rsa_jwk], [rsa_jwk, mldsa65_jwk]):
+            with self.subTest(first=key_set[0]["kty"]):
+                cache.clear()
+                jwks._signing_keys_by_url.clear()
+                mock_fetch_data.return_value = {"keys": key_set}
+                self.assertEqual(jwks.get_public_key(self.jwks_url, "shared", _alg_in("RS256")).as_pem, self.key.as_pem)
+                self.assertEqual(jwks.get_public_key(self.jwks_url, "shared", _alg_in("ML-DSA-65")).as_pem, mldsa65_key.as_pem)
+                first_listed = self.key if key_set[0] is rsa_jwk else mldsa65_key
+                self.assertEqual(jwks.get_public_key(self.jwks_url, "shared", _alg_in("EdDSA")).as_pem, first_listed.as_pem)
+                self.assertEqual(jwks.get_signing_key(self.jwks_url, "shared").algorithm_name, "RS512")
+
+    @requires_mldsa65
+    def test_unusable_keys_are_skipped(self, mock_fetch_data: mock.MagicMock) -> None:
+        mldsa65_jwk = MLDSA65PrivateKey.generate().public_key.as_jwk
+        mldsa44_pub = base64url_encode(mldsa.MLDSA44PrivateKey.generate().public_key().public_bytes_raw()).decode()
+        unusable = [
+            {**mldsa65_jwk, "kid": "short-pub", "pub": mldsa65_jwk["pub"][:-8]},
+            {**mldsa65_jwk, "kid": "padded-pub", "pub": mldsa65_jwk["pub"] + "="},
+            {**mldsa65_jwk, "kid": "non-string-pub", "pub": 12},
+            {key: value for key, value in mldsa65_jwk.items() if key != "pub"} | {"kid": "no-pub"},
+            {key: value for key, value in mldsa65_jwk.items() if key != "alg"} | {"kid": "no-alg"},
+            {**mldsa65_jwk, "kid": "ml-dsa-44", "alg": "ML-DSA-44", "pub": mldsa44_pub},
+            {**MLDSA65Algorithm.to_jwk(mldsa.MLDSA65PrivateKey.generate(), as_dict=True), "kid": "private", "use": "sig"},
+            {**mldsa65_jwk, "kid": "null-priv", "priv": None},
+            {**mldsa65_jwk, "kid": "encryption", "use": "enc"},
+            {**mldsa65_jwk, "kid": ""},
+            {**mldsa65_jwk, "kid": 12},
+            {**self.key.as_jwk, "kid": "list-alg", "alg": ["RS256"]},
+            "not a JWK",
+        ]
+        signing_keys = jwks._parse_signing_keys({"keys": [*unusable, self.key.as_jwk, mldsa65_jwk]})
+        self.assertEqual([signing_key.key_id for signing_key in signing_keys], [self.key.fingerprint, mldsa65_jwk["kid"]])
 
     def test_refresh_worker_survives_thread_start_failure(self, mock_fetch_data: mock.MagicMock) -> None:
         worker = jwks._RefreshWorker()
