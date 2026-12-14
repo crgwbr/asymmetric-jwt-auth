@@ -393,9 +393,36 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
 
         self.key_ed25519 = Ed25519PrivateKey.generate()
         self.key_rsa = RSAPrivateKey.generate()
+        self.key_mldsa65 = MLDSA65PrivateKey.generate()
 
         self.next_middleware = mock.MagicMock()
         self.run_middleware = JWTAuthMiddleware(self.next_middleware)
+
+    @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
+    def test_authenticate_request_mldsa65(self, mock_fetch_data: mock.MagicMock) -> None:
+        mock_fetch_data.return_value = {"keys": [self.key_rsa.public_key.as_jwk, self.key_mldsa65.public_key.as_jwk]}
+        endpoint = JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url)
+        self.assertLoggedIn(self.authenticate(self.key_mldsa65))
+        endpoint.refresh_from_db()
+        self.assertIsNotNone(endpoint.last_used_on)
+
+    @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
+    def test_forged_ml_dsa_65_token_does_same_work_for_real_and_unknown_users(self, mock_fetch_data: mock.MagicMock) -> None:
+        mock_fetch_data.return_value = {"keys": [self.key_mldsa65.public_key.as_jwk]}
+        JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url)
+        self.assertLoggedIn(self.authenticate(self.key_mldsa65))
+        with mock.patch.object(jwks, "_queue_refresh"):
+            for kid in (None, "forged", self.key_mldsa65.public_key.fingerprint):
+                with self.subTest(kid=kid):
+                    real = self.run_counting_work(forged_auth_header(self.user.username, "ML-DSA-65", kid, 3309))
+                    unknown = self.run_counting_work(forged_auth_header("rusty", "ML-DSA-65", kid, 3309))
+                    self.assertEqual(real, unknown)
+                    self.assertEqual(real, (3, 1, 4))
+                    real_keys = self.checked_keys(forged_auth_header(self.user.username, "ML-DSA-65", kid, 3309))
+                    unknown_keys = self.checked_keys(forged_auth_header("rusty", "ML-DSA-65", kid, 3309))
+                    self.assertEqual(real_keys, unknown_keys)
+                    # One ML-DSA-65 check for each repository: stored keys and JWKS
+                    self.assertEqual(real_keys, ["Ed25519", "ML-DSA-65", "ML-DSA-65", "RSA-2048"])
 
     @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
     def test_authenticate_request_rsa(self, mock_fetch_data):
@@ -493,20 +520,28 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
 
     @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
     def test_key_id_of_other_key_type_does_same_signature_checks(self, mock_fetch_data: mock.MagicMock) -> None:
-        mock_fetch_data.return_value = {"keys": [self.key_rsa.public_key.as_jwk]}
+        mock_fetch_data.return_value = {"keys": [self.key_rsa.public_key.as_jwk, self.key_mldsa65.public_key.as_jwk]}
         JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url)
         self.authenticate(self.key_rsa)
-        kid = self.key_rsa.public_key.fingerprint
 
-        def count_signature_checks(username: str) -> int:
-            request = self.rfactory.get("/", HTTP_AUTHORIZATION=forged_auth_header(username, "EdDSA", kid))
+        def count_signature_checks(username: str, alg: str, kid: str) -> int:
+            request = self.rfactory.get("/", HTTP_AUTHORIZATION=forged_auth_header(username, alg, kid))
             with mock.patch.object(PyJWS, "get_algorithm_by_name", autospec=True, side_effect=PyJWS.get_algorithm_by_name) as checks:
                 self.run_middleware(request)
             self.assertNotLoggedIn(request)
             return checks.call_count
 
+        cases = (
+            ("EdDSA", self.key_rsa),
+            ("ML-DSA-65", self.key_rsa),
+            ("RS256", self.key_mldsa65),
+            ("EdDSA", self.key_mldsa65),
+        )
         with mock.patch.object(jwks, "_queue_refresh"):
-            self.assertEqual(count_signature_checks(self.user.username), count_signature_checks("rusty"))
+            for alg, key in cases:
+                kid = key.public_key.fingerprint
+                with self.subTest(alg=alg, key=_describe_key(key.public_key)):
+                    self.assertEqual(count_signature_checks(self.user.username, alg, kid), count_signature_checks("rusty", alg, kid))
 
     @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
     def test_expired_key_set_is_not_fetched_inline(self, mock_fetch_data: mock.MagicMock) -> None:

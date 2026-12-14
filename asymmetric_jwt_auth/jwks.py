@@ -10,7 +10,7 @@ That keeps idle key sets fresh, so a key set can be distrusted once it is older 
 bounds how long a key removed from its endpoint is still accepted.
 """
 
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 import hashlib
@@ -25,16 +25,17 @@ import threading
 import time
 import urllib.request
 
-from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa, rsa
 from django.core.cache import cache
 from django.db import close_old_connections
-from jwt import PyJWK, PyJWKSet
+from jwt import PyJWK
 from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError, PyJWTError
 
 if TYPE_CHECKING:
     from _typeshed import WriteableBuffer
 
 from . import get_setting
+from .algorithms import AKP_KEY_TYPE, MLDSA65Algorithm
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,15 @@ class CachedKeySet(TypedDict):
     fetched_at: float
     #: ``None`` when the endpoint has never returned a usable response.
     jwks: dict[str, object] | None
+
+
+class SigningKey(NamedTuple):
+    """
+    A public signing key from a JWKS endpoint's key set.
+    """
+
+    key_id: str
+    key: rsa.RSAPublicKey | ed25519.Ed25519PublicKey | mldsa.MLDSA65PublicKey
 
 
 class _RefreshWorker:
@@ -148,11 +158,11 @@ def _close_old_connections() -> None:
 
 
 _refresh_worker = _RefreshWorker()
-_signing_keys_by_url: dict[str, tuple[float, list[PyJWK]]] = {}
+_signing_keys_by_url: dict[str, tuple[float, list[SigningKey]]] = {}
 _last_refresh_by_url: dict[str, float] = {}
 
 
-def get_signing_key(jwks_url: str, kid: str | None) -> PyJWK:
+def get_signing_key(jwks_url: str, kid: str | None) -> SigningKey:
     """
     Get the signing key with the given key ID from the key set published at ``jwks_url``.
 
@@ -189,7 +199,7 @@ def _cache_key(jwks_url: str) -> str:
     return f"{_CACHE_KEY_PREFIX}-{hashlib.sha256(jwks_url.encode()).hexdigest()}"
 
 
-def _get_signing_keys(jwks_url: str, entry: CachedKeySet) -> list[PyJWK]:
+def _get_signing_keys(jwks_url: str, entry: CachedKeySet) -> list[SigningKey]:
     parsed = _signing_keys_by_url.get(jwks_url)
     if parsed is not None and parsed[0] == entry["fetched_at"]:
         return parsed[1]
@@ -198,16 +208,29 @@ def _get_signing_keys(jwks_url: str, entry: CachedKeySet) -> list[PyJWK]:
     return signing_keys
 
 
-def _parse_signing_keys(jwks: dict[str, object] | None) -> list[PyJWK]:
-    if jwks is None:
+def _parse_signing_keys(jwks: dict[str, object] | None) -> list[SigningKey]:
+    jwk_list = None if jwks is None else jwks.get("keys")
+    if not isinstance(jwk_list, list):
         return []
+    signing_keys = (_parse_signing_key(jwk) for jwk in jwk_list if isinstance(jwk, dict))
+    return [signing_key for signing_key in signing_keys if signing_key is not None]
+
+
+def _parse_signing_key(jwk: dict[str, object]) -> SigningKey | None:
+    """
+    The public signing key ``jwk`` describes, or ``None`` if it's malformed, isn't for signing, has no key ID, or
+    is of a type this library can't verify with. PyJWT can't read RFC 9964 ``AKP`` keys, so those are read here.
+    """
+    kid = jwk.get("kid")
+    if not isinstance(kid, str) or not kid or jwk.get("use") not in ("sig", None):
+        return None
     try:
-        key_set = PyJWKSet.from_dict(jwks)
-    except PyJWTError:
-        return []
-    return [
-        key for key in key_set.keys if key.public_key_use in ("sig", None) and key.key_id and isinstance(key.key, rsa.RSAPublicKey | ed25519.Ed25519PublicKey)
-    ]
+        key = MLDSA65Algorithm.from_jwk(jwk) if jwk.get("kty") == AKP_KEY_TYPE else PyJWK(jwk).key
+    except (PyJWTError, TypeError, ValueError):
+        return None
+    if not isinstance(key, rsa.RSAPublicKey | ed25519.Ed25519PublicKey | mldsa.MLDSA65PublicKey):
+        return None
+    return SigningKey(kid, key)
 
 
 def _refresh(jwks_url: str) -> CachedKeySet:
