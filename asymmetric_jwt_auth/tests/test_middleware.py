@@ -10,6 +10,7 @@ from django.db import connection
 from django.http import HttpRequest
 from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from freezegun import freeze_time
 from jwt.api_jws import PyJWS
 from jwt.exceptions import PyJWKClientConnectionError
@@ -299,6 +300,40 @@ class MiddlewareTest(BaseMiddlewareTest):
         self.assertNotLoggedIn(request2)
         self.assertEqual(self.next_middleware.call_count, 2)
 
+    def test_expired_key_is_refused(self) -> None:
+        with freeze_time():
+            PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now())
+            for private_key in (self.key_rsa, self.key_ed25519):
+                with self.subTest(key=_describe_key(private_key.public_key)):
+                    request = self.rfactory.get("/", HTTP_AUTHORIZATION=Token(self.user.username).create_auth_header(private_key))
+                    self.run_middleware(request)
+                    self.assertNotLoggedIn(request)
+        self.assertFalse(PublicKey.objects.filter(last_used_on__isnull=False).exists())
+
+    def test_key_with_future_or_no_expiry_is_accepted(self) -> None:
+        for expires_on in (None, timezone.now() + timedelta(minutes=1)):
+            with self.subTest(expires_on=expires_on):
+                PublicKey.objects.filter(user=self.user).update(expires_on=expires_on, last_used_on=None)
+                request = self.rfactory.get("/", HTTP_AUTHORIZATION=Token(self.user.username).create_auth_header(self.key_rsa))
+                self.run_middleware(request)
+                self.assertLoggedIn(request, self.user_key_rsa)
+
+    def test_expired_key_does_same_work_as_missing_key(self) -> None:
+        # Two expired keys of one type, so checking a decoy in place of each would add a signature check
+        PublicKey.objects.create(user=self.user, key=RSAPrivateKey.generate().public_key.as_pem.decode())
+        PublicKey.objects.filter(user=self.user).update(expires_on=timezone.now() - timedelta(minutes=1))
+        for private_key in (self.key_rsa, self.key_ed25519):
+            with self.subTest(key=_describe_key(private_key.public_key)):
+                real = Token(self.user.username).create_auth_header(private_key)
+                unknown = Token("rusty").create_auth_header(private_key)
+                self.assertEqual(self.run_counting_work(real), (3, 1, 3))
+                self.assertEqual(self.run_counting_work(unknown), (3, 1, 3))
+                self.assertEqual(self.checked_keys(real), self.checked_keys(unknown))
+                request = self.rfactory.get("/", HTTP_AUTHORIZATION=real)
+                with mock.patch.object(UntrustedToken, "verify", autospec=True, side_effect=UntrustedToken.verify) as verify:
+                    self.run_middleware(request)
+                self.assertNotIn(private_key.public_key.fingerprint, [call.kwargs["public_key"].fingerprint for call in verify.call_args_list])
+
 
 class MiddlewareJWKSTest(BaseMiddlewareTest):
     jwks_url = "https://example.com/.well-known/jwks.json"
@@ -544,6 +579,43 @@ class MiddlewareJWKSTest(BaseMiddlewareTest):
         with mock.patch.object(jwks, "_queue_refresh") as mock_start_refresh:
             for _ in range(3):
                 self.assertNotLoggedIn(self.authenticate(self.key_rsa))
+        self.assertEqual(mock_fetch_data.call_count, 1)
+        mock_start_refresh.assert_not_called()
+
+    @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
+    def test_expired_endpoint_is_refused(self, mock_fetch_data: mock.MagicMock) -> None:
+        mock_fetch_data.return_value = {"keys": [self.key_rsa.public_key.as_jwk]}
+        with freeze_time():
+            JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url, expires_on=timezone.now())
+            self.assertNotLoggedIn(self.authenticate(self.key_rsa))
+        mock_fetch_data.assert_not_called()
+        self.refresh_worker.watch.assert_not_called()
+
+    @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
+    def test_endpoint_with_future_or_no_expiry_is_accepted(self, mock_fetch_data: mock.MagicMock) -> None:
+        mock_fetch_data.return_value = {"keys": [self.key_rsa.public_key.as_jwk]}
+        endpoint = JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url)
+        for expires_on in (None, timezone.now() + timedelta(minutes=1)):
+            with self.subTest(expires_on=expires_on):
+                JWKSEndpointTrust.objects.filter(pk=endpoint.pk).update(expires_on=expires_on)
+                self.assertLoggedIn(self.authenticate(self.key_rsa))
+
+    @mock.patch("asymmetric_jwt_auth.jwks._fetch_jwks")
+    def test_expired_endpoint_does_same_work_as_missing_endpoint(self, mock_fetch_data: mock.MagicMock) -> None:
+        mock_fetch_data.return_value = {"keys": [self.key_rsa.public_key.as_jwk]}
+        endpoint = JWKSEndpointTrust.objects.create(user=self.user, jwks_url=self.jwks_url)
+        self.assertLoggedIn(self.authenticate(self.key_rsa))
+        JWKSEndpointTrust.objects.filter(pk=endpoint.pk).update(expires_on=timezone.now() - timedelta(minutes=1))
+        real = Token(self.user.username).create_auth_header(self.key_rsa)
+        unknown = Token("rusty").create_auth_header(self.key_rsa)
+        with mock.patch.object(jwks, "_queue_refresh") as mock_start_refresh:
+            self.assertEqual(self.run_counting_work(real), (3, 1, 3))
+            self.assertEqual(self.run_counting_work(unknown), (3, 1, 3))
+            self.assertEqual(self.checked_keys(real), self.checked_keys(unknown))
+            request = self.rfactory.get("/", HTTP_AUTHORIZATION=real)
+            with mock.patch.object(UntrustedToken, "verify", autospec=True, side_effect=UntrustedToken.verify) as verify:
+                self.run_middleware(request)
+        self.assertNotIn(self.key_rsa.public_key.fingerprint, [call.kwargs["public_key"].fingerprint for call in verify.call_args_list])
         self.assertEqual(mock_fetch_data.call_count, 1)
         mock_start_refresh.assert_not_called()
 

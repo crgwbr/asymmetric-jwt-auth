@@ -4,6 +4,8 @@ import functools
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import User
+from django.db.models import Q
+from django.utils import timezone
 from jwt.exceptions import PyJWKClientError
 from jwt.utils import base64url_decode
 
@@ -57,6 +59,14 @@ def _get_signature_length(untrusted_token: UntrustedToken) -> int:
         return 0
 
 
+def _unexpired() -> Q:
+    """
+    Match the keys and endpoints whose ``expires_on`` hasn't passed. Expired rows are left out of the query rather than
+    skipped while checking, so a user whose key has expired gets the same decoy checks as a user who never had one.
+    """
+    return Q(expires_on__isnull=True) | Q(expires_on__gt=timezone.now())
+
+
 def _is_wrong_size(public_key: keys.FacadePublicKey, signature_length: int) -> bool:
     """
     Whether ``public_key`` is an RSA key that would reject a signature ``signature_length`` bytes long before doing any
@@ -92,9 +102,9 @@ class DjangoPublicKeyListRepository(BasePublicKeyRepository):
         untrusted_token: UntrustedToken,
     ) -> Token | None:
         """
-        Attempt to verify a JWT for the given user using public keys from the PublicKey model.
+        Attempt to verify a JWT for the given user using their unexpired public keys from the PublicKey model.
         """
-        match = self._verify(models.PublicKey.objects.filter(user=user), untrusted_token)
+        match = self._verify(models.PublicKey.objects.filter(_unexpired(), user=user), untrusted_token)
         if match is None:
             return None
         token, user_key = match
@@ -102,7 +112,7 @@ class DjangoPublicKeyListRepository(BasePublicKeyRepository):
         return token
 
     def simulate_attempt_to_verify_token(self, username: str, untrusted_token: UntrustedToken) -> None:
-        self._verify(models.PublicKey.objects.filter(user__isnull=True), untrusted_token)
+        self._verify(models.PublicKey.objects.filter(_unexpired(), user__isnull=True), untrusted_token)
 
     def _verify(
         self,
@@ -140,9 +150,9 @@ class DjangoJWKSRepository(BasePublicKeyRepository):
         untrusted_token: UntrustedToken,
     ) -> Token | None:
         """
-        Attempt to verify a JWT for the given user using public keys the user's JWKS endpoint.
+        Attempt to verify a JWT for the given user using public keys from the user's JWKS endpoint, unless it has expired.
         """
-        match = self._verify(models.JWKSEndpointTrust.objects.filter(user=user), untrusted_token)
+        match = self._verify(models.JWKSEndpointTrust.objects.filter(_unexpired(), user=user), untrusted_token)
         if match is None:
             return None
         token, jwks_endpoint = match
@@ -150,7 +160,7 @@ class DjangoJWKSRepository(BasePublicKeyRepository):
         return token
 
     def simulate_attempt_to_verify_token(self, username: str, untrusted_token: UntrustedToken) -> None:
-        self._verify(models.JWKSEndpointTrust.objects.filter(user__isnull=True), untrusted_token)
+        self._verify(models.JWKSEndpointTrust.objects.filter(_unexpired(), user__isnull=True), untrusted_token)
 
     def _verify(
         self,
