@@ -58,3 +58,32 @@ A key set stops being trusted ``JWKS_CACHE_MAX_AGE`` seconds (1 hour by default)
 A token signed with a key that its endpoint has only just published can be rejected until the next refresh, usually a moment later. The ``JWKS_CACHE_TTL``, ``JWKS_CACHE_MAX_AGE``, ``JWKS_REFRESH_COOLDOWN``, and ``JWKS_FETCH_TIMEOUT`` settings control the timing.
 
 Each process refreshes key sets one at a time, so a single slow or misbehaving endpoint must not hold up the others. A download may take at most ``JWKS_FETCH_TIMEOUT`` seconds in total (5 by default), from connecting and the TLS handshake to the last byte (only the DNS lookup is not counted), however slowly the endpoint responds, and a response larger than ``JWKS_MAX_RESPONSE_BYTES`` (1 MiB by default, headers included) is rejected. Either counts as a failed refresh, so the cached key set is kept.
+
+Key Expiration
+--------------
+
+Both ``PublicKey`` and ``JWKSEndpointTrust`` have an optional ``expires_on`` date/time field. It defaults to blank (``None``), meaning the key or endpoint never expires. Keys and endpoints stored before this release stay blank, so nothing changes until you set a date. The library never gives new keys a lifetime of its own.
+
+You can set ``expires_on`` in the Django admin using the "Expires On" field on the "Public Keys" and "JSON Web Key Sets" pages, or directly in code:
+
+.. code:: python
+
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from asymmetric_jwt_auth.models import PublicKey
+
+    PublicKey.objects.create(
+        user=user,
+        key=public_key_pem,
+        expires_on=timezone.now() + timedelta(days=90),
+    )
+
+Use a timezone-aware datetime, such as one from ``django.utils.timezone.now()``.
+
+Once ``expires_on`` is reached, a key no longer authenticates any request. For a JWKS endpoint, no key in that endpoint's key set authenticates requests for that user. A request signed with an expired key continues unauthenticated, the same as one signed with a key the server doesn't know.
+
+To rotate a key, add the new key and set the old key's ``expires_on`` to the time clients will have switched to the new one—both keys work until then. You can also clear ``expires_on`` to make a key work again with no end date, or set a later date to extend it.
+
+Expired keys aren't deleted. They stay in the database and the admin until you delete them. Because an expired key never authenticates a request, it never updates ``last_used_on``. Checking a token against an expired key takes the same work as checking it against a missing one, so response times don't show whether a user's key has expired.
