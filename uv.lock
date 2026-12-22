@@ -129,8 +129,8 @@ dev = [
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "sphinx", specifier = ">=8.2.3,<9" },
     { name = "sphinx-rtd-theme", specifier = ">=3.1.1,<4" },
-    { name = "tox", specifier = ">=4.70.0" },
-    { name = "tox-uv", specifier = ">=1.40.0" },
+    { name = "tox", specifier = ">=4.71.0" },
+    { name = "tox-uv", specifier = ">=1.40.1" },
 ]
 
 [[package]]
