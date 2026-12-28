@@ -260,6 +260,30 @@ class StandardClaimsTest(SimpleTestCase):
                 self.check(self.sign(claims))
             self.assertEqual(raised.exception.claim, name)
 
+    def test_a_string_is_one_value(self) -> None:
+        # A claim for each letter, so splitting the name up would find them all
+        without_exp = self.claims(e=1, x=1, p=1)
+        del without_exp["exp"]
+        with self.assertRaises(MissingRequiredClaimError) as raised:
+            self.check(self.sign(without_exp), required_claims="exp")
+        self.assertEqual(raised.exception.claim, "exp")
+        claims = self.claims()
+        self.assertEqual(self.check(self.sign(claims), required_claims="exp"), claims)
+        for part in ("h", "https://auth.example.com"):
+            with self.subTest(aud=part), self.assertRaises(InvalidAudienceError):
+                self.check(self.sign(self.claims(aud=part)))
+        for part in ("c", "client"):
+            with self.subTest(iss=part), self.assertRaises(InvalidIssuerError):
+                self.check(self.sign(self.claims(iss=part)))
+
+    def test_falsey_audience_claim_counts_as_none(self) -> None:
+        for aud in ("", [], None, False, 0):
+            claims = self.claims(aud=aud)
+            with self.subTest(aud=aud):
+                self.assertEqual(self.check(self.sign(claims), audience=None, required_claims=()), claims)
+                with self.assertRaises(MissingRequiredClaimError):
+                    self.check(self.sign(claims))
+
     def test_expired_token(self) -> None:
         expired = int((datetime.now(tz=UTC) - timedelta(minutes=1)).timestamp())
         with self.assertRaises(ExpiredSignatureError):

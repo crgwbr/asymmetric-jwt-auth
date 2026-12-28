@@ -7,6 +7,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.utils import timezone
+from freezegun import freeze_time
 from jwt import PyJWKClient
 import jwt
 
@@ -46,6 +47,7 @@ class ValidatePublicKeyTest(TestCase):
 
 
 class IsExpiredTest(TestCase):
+    @freeze_time("2026-01-01")
     def test_is_expired(self) -> None:
         now = timezone.now()
         for model in (models.PublicKey, models.JWKSEndpointTrust):

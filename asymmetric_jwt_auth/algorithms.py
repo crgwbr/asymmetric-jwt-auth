@@ -180,7 +180,7 @@ def decode_jwt(
     *,
     audience: str | Collection[str] | None = None,
     issuer: str | Collection[str] | None = None,
-    required_claims: Collection[str] = (),
+    required_claims: str | Collection[str] = (),
 ) -> dict[str, Any]:
     """
     Verify and decode a JWT with :func:`jwt.decode`, given the algorithms of one key. For an ML-DSA-65 key, the
@@ -193,13 +193,14 @@ def decode_jwt(
     :param algorithms: the key's ``allowed_algorithms``. Never build this from the token's own ``alg`` header, which
         whoever made the token controls.
     :param audience: the audience the token must be for, or several of which it must name at least one. When ``None``,
-        a token with an ``aud`` claim is refused.
+        a token with an ``aud`` claim is refused, unless the claim is falsey (such as ``""``, ``[]`` or ``null``).
     :param issuer: the issuer the token must come from, or several of which it must name one. When ``None``, ``iss``
         isn't checked.
-    :param required_claims: names of claims the token must have.
+    :param required_claims: the name of a claim the token must have, or several names, all of which it must have.
     :raises jwt.InvalidTokenError: if the token doesn't verify.
     """
-    options: Options = {"require": list(required_claims)}
+    # A string is a collection of its characters, so it would otherwise require a claim named after each one
+    options: Options = {"require": [required_claims] if isinstance(required_claims, str) else list(required_claims)}
     if ML_DSA_65 in algorithms:
         _mldsa65_jws.decode_complete(token, key=key, algorithms=algorithms)
         options = {**_CLAIM_CHECKS, **options}
