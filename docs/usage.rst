@@ -174,4 +174,91 @@ This rule only applies to private keys. Public keys load in either case.
 
 Here ``kid`` is the key's fingerprint (the SHA-256 of its PEM text in hex, the same as for RSA keys), and each ML-DSA-65 key adds about 2.7 KB to a JWKS response, so the default ``JWKS_MAX_RESPONSE_BYTES`` limit (1 MiB) still fits hundreds of them. A JWKS endpoint a user trusts can publish ML-DSA-65 keys in the same ``AKP`` form, while ``AKP`` keys for other algorithms (such as ``ML-DSA-44`` or ``ML-DSA-87``), ``AKP`` keys that include their private ``priv`` member, and malformed keys are skipped like any other key the library can't use.
 
+Tokens with Standard Claims
+---------------------------
+
+The middleware uses a token format of its own, with ``username``, ``time`` and ``nonce`` claims. You can also use the library's keys, ML-DSA-65 support and JWKS lookup for JWTs that carry the standard claims instead, such as the client assertions of `RFC 7523 <https://www.rfc-editor.org/rfc/rfc7523>`_ (``private_key_jwt``). None of the functions below need the middleware or its claims.
+
+**Signing.** ``encode_jwt`` signs any claims with any key type:
+
+.. code:: python
+
+    import time
+    import uuid
+
+    from asymmetric_jwt_auth.algorithms import encode_jwt
+    from asymmetric_jwt_auth.keys import PrivateKey
+
+    privkey = PrivateKey.load_pem_from_file('client.privkey')
+    pubkey = privkey.public_key
+
+    token = encode_jwt(
+        {
+            'iss': 'client-1',
+            'sub': 'client-1',
+            'aud': 'https://auth.example.com/token',
+            'exp': int(time.time()) + 60,
+            'jti': str(uuid.uuid4()),
+        },
+        key=privkey.as_pem,
+        algorithm=pubkey.allowed_algorithms[0],
+        headers={'kid': pubkey.fingerprint},
+    )
+
+The ``kid`` header is how the other side finds the key in a JWKS. The library's JWKS view publishes each key under its fingerprint.
+
+**Finding the key.** ``JWKSEndpointTrust.get_signing_key`` finds the key a token names in the endpoint's key set, with the caching and refreshes described in :doc:`install`. It reads only the token's headers. To look a key up by URL, without a ``JWKSEndpointTrust`` row, call ``jwks.get_public_key``:
+
+.. code:: python
+
+    from asymmetric_jwt_auth import jwks
+    from asymmetric_jwt_auth.tokens import UntrustedToken
+
+    untrusted_token = UntrustedToken(token)
+    pubkey = jwks.get_public_key(
+        'https://client.example.com/.well-known/jwks.json',
+        untrusted_token.get_claimed_key_id(),
+        untrusted_token.has_supported_algorithm,
+    )
+
+Both raise ``jwt.exceptions.PyJWKClientError`` when no key matches. For a key stored as a ``PublicKey``, use its ``get_key()``.
+
+Neither ``get_signing_key`` nor ``get_key`` checks ``expires_on``, so check ``is_expired`` yourself, after the lookup.
+
+**Checking.** Pass ``decode_jwt`` the audience you expect and the claims a token must have:
+
+.. code:: python
+
+    from typing import Any
+
+    from asymmetric_jwt_auth.algorithms import decode_jwt
+    from asymmetric_jwt_auth.models import JWKSEndpointTrust
+    from asymmetric_jwt_auth.tokens import UntrustedToken
+    from jwt.exceptions import InvalidTokenError, PyJWKClientError
+
+    def check_token(endpoint: JWKSEndpointTrust, client_id: str, token: str) -> dict[str, Any] | None:
+        try:
+            pubkey = endpoint.get_signing_key(UntrustedToken(token))
+        except PyJWKClientError:
+            return None
+        if endpoint.is_expired:
+            return None
+        try:
+            claims = decode_jwt(
+                token,
+                key=pubkey.as_pem.decode(),
+                algorithms=pubkey.allowed_algorithms,
+                audience='https://auth.example.com/token',
+                issuer=client_id,
+                required_claims=['iss', 'sub', 'aud', 'exp', 'jti'],
+            )
+        except InvalidTokenError:
+            return None
+        return claims if claims['sub'] == client_id else None
+
+- Always pass the key's own ``allowed_algorithms``. Never build the list from the token's ``alg`` header, which whoever made the token controls.
+- ``exp``, ``nbf`` and ``iat`` are checked when the token has them. A token without ``exp`` never expires unless ``required_claims`` lists it.
+- Without ``audience``, a token that has an ``aud`` claim is refused.
+- The library doesn't track ``jti`` values. To make tokens single-use, remember each ``jti`` until its token expires, and refuse one you've already seen.
+
 .. _requests: http://www.python-requests.org/
