@@ -1,3 +1,14 @@
+## v1.6.0 (2026-12-28)
+
+### Feat
+
+- add is_expired to stored public keys and JWKS endpoints (#39905)
+- check the audience, issuer and required claims of a JWT (#39905)
+
+### Fix
+
+- treat a string of required claims as one claim name (#39905)
+
 ## v1.5.0 (2026-12-14)
 
 ### Feat
