@@ -181,9 +181,9 @@ def get_signing_key(jwks_url: str, kid: str | None) -> PyJWK:
 def get_public_key(jwks_url: str, kid: str | None, token_alg_in: Callable[[Collection[str]], bool]) -> keys.FacadePublicKey:
     """
     Like :func:`get_signing_key`, but also finds ML-DSA-65 keys. ``token_alg_in(algorithms)`` says whether the token's
-    ``alg`` is one of ``algorithms``. Of the keys with the given ID, the first that can verify that ``alg`` is
-    returned, so a key of another type listed first under the same ID doesn't hide it. When none can, the first key
-    with the ID is returned.
+    ``alg`` is one of ``algorithms``, as ``UntrustedToken.has_supported_algorithm`` does. Of the keys with the given
+    ID, the first that can verify that ``alg`` is returned, so a key of another type listed first under the same ID
+    doesn't hide it. When none can, the first key with the ID is returned.
 
     :raises PyJWKClientError: if no trusted signing key has the given key ID.
     """

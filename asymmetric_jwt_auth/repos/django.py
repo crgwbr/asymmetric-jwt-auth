@@ -78,14 +78,6 @@ def _unexpired() -> Q:
     return Q(expires_on__isnull=True) | Q(expires_on__gt=timezone.now())
 
 
-def _has_expired(row: models.PublicKey | models.JWKSEndpointTrust) -> bool:
-    """
-    Whether ``row`` has expired since the query that loaded it. A request can wait seconds on a JWKS download, so each
-    row is checked again just before its key is used.
-    """
-    return row.expires_on is not None and row.expires_on <= timezone.now()
-
-
 def _is_wrong_size(public_key: keys.FacadePublicKey, signature_length: int) -> bool:
     """
     Whether ``public_key`` is an RSA key that would reject a signature ``signature_length`` bytes long before doing any
@@ -144,8 +136,8 @@ class DjangoPublicKeyListRepository(BasePublicKeyRepository):
         decoys = _get_decoys(signature_length)
         key_types: set[type[keys.FacadePublicKey]] = set()
         for user_key in user_keys:
-            # Skipped rather than swapped for a decoy, so it costs the same as a row the query left out
-            if _has_expired(user_key):
+            # Expired since the query. Skipped rather than swapped for a decoy, so it costs the same as a row the query left out
+            if user_key.is_expired:
                 continue
             try:
                 public_key = user_key.get_key()
@@ -209,7 +201,8 @@ class DjangoJWKSRepository(BasePublicKeyRepository):
                 # A key that can't verify the token's alg or signature length would reject it before any signature math
                 if not untrusted_token.has_supported_algorithm(public_key.allowed_algorithms) or _is_wrong_size(public_key, signature_length):
                     public_key = decoy_key
-            if _has_expired(jwks_endpoint):
+            # Checked again just before the key is used, because the lookup can wait seconds on a JWKS download
+            if jwks_endpoint.is_expired:
                 public_key = decoy_key
             token = untrusted_token.verify(public_key=public_key)
             if token:

@@ -1,13 +1,17 @@
+from datetime import timedelta
 from unittest import mock
+import time
 
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.utils import timezone
+from freezegun import freeze_time
 from jwt import PyJWKClient
 import jwt
 
-from .. import jwks, keys, models, tokens
+from .. import algorithms, jwks, keys, models, tokens
 from . import data
 from .support import requires_mldsa65
 
@@ -40,6 +44,16 @@ class ValidatePublicKeyTest(TestCase):
     def test_invalid_ed25519_openssh(self):
         with self.assertRaises(ValidationError):
             models.validate_public_key(data.OPENSSH_ED25519_INVALID.decode())
+
+
+class IsExpiredTest(TestCase):
+    @freeze_time("2026-01-01")
+    def test_is_expired(self) -> None:
+        now = timezone.now()
+        for model in (models.PublicKey, models.JWKSEndpointTrust):
+            for expires_on, is_expired in ((None, False), (now + timedelta(minutes=1), False), (now, True), (now - timedelta(minutes=1), True)):
+                with self.subTest(model=model.__name__, expires_on=expires_on):
+                    self.assertIs(model(expires_on=expires_on).is_expired, is_expired)
 
 
 class PublicKeyTest(TestCase):
@@ -117,6 +131,33 @@ class JWKSEndpointTrustTest(TestCase):
                 "gty": "client-credentials",
             },
         )
+
+    def _check_standard_claims_token(self, private_key: keys.FacadePrivateKey) -> None:
+        public_key = private_key.public_key
+        claims: dict[str, object] = {"iss": "client-1", "sub": "client-1", "aud": "https://auth.example.com/token", "exp": int(time.time()) + 60, "jti": "a"}
+        token = algorithms.encode_jwt(claims, key=private_key.as_pem, algorithm=public_key.allowed_algorithms[0], headers={"kid": public_key.fingerprint})
+        # Not the URL other tests use, whose cached key set this would replace
+        self.jwks.jwks_url = "https://client.example.com/.well-known/jwks.json"
+        cache.clear()
+        with mock.patch.object(jwks, "_fetch_jwks", return_value={"keys": [public_key.as_jwk]}):
+            found_key = self.jwks.get_signing_key(tokens.UntrustedToken(token))
+        self.assertEqual(found_key.as_pem, public_key.as_pem)
+        checked = algorithms.decode_jwt(
+            token,
+            key=found_key.as_pem.decode(),
+            algorithms=found_key.allowed_algorithms,
+            audience="https://auth.example.com/token",
+            issuer="client-1",
+            required_claims=("iss", "sub", "aud", "exp", "jti"),
+        )
+        self.assertEqual(checked, claims)
+
+    def test_standard_claims_token_rsa(self) -> None:
+        self._check_standard_claims_token(keys.RSAPrivateKey.generate())
+
+    @requires_mldsa65
+    def test_standard_claims_token_mldsa65(self) -> None:
+        self._check_standard_claims_token(keys.MLDSA65PrivateKey.generate())
 
     def test_jwks_client_is_deprecated(self) -> None:
         with self.assertWarns(DeprecationWarning):

@@ -90,6 +90,13 @@ class PublicKey(models.Model):
         verbose_name = _("Public Key")
         verbose_name_plural = _("Public Keys")
 
+    @property
+    def is_expired(self) -> bool:
+        """
+        Whether ``expires_on`` has passed. :meth:`get_key` returns an expired key all the same.
+        """
+        return self.expires_on is not None and self.expires_on <= timezone.now()
+
     def get_key(self) -> keys.FacadePublicKey:
         key_bytes = force_bytes(self.key)
         exc, key = keys.PublicKey.load_serialized_public_key(key_bytes)
@@ -149,6 +156,14 @@ class JWKSEndpointTrust(models.Model):
         verbose_name_plural = _("JSON Web Key Sets")
 
     @property
+    def is_expired(self) -> bool:
+        """
+        Whether ``expires_on`` has passed. :meth:`get_signing_key` finds an expired endpoint's keys all the same, and can
+        wait on a download, so check this after calling it.
+        """
+        return self.expires_on is not None and self.expires_on <= timezone.now()
+
+    @property
     def jwks_client(self) -> PyJWKClient:
         """
         Deprecated: authentication no longer uses this. Use :meth:`get_signing_key` instead.
@@ -159,7 +174,8 @@ class JWKSEndpointTrust(models.Model):
     def get_signing_key(self, untrusted_token: tokens.UntrustedToken) -> keys.FacadePublicKey:
         """
         Get the key from this endpoint's key set whose ID matches the token's ``kid`` header, preferring one that can
-        verify the token's ``alg`` when several share the ID.
+        verify the token's ``alg`` when several share the ID. Only the token's headers are read, so its claims can be
+        anything.
 
         :raises PyJWKClientError: if no cached signing key matches.
         """

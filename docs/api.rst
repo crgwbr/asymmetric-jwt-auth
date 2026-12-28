@@ -28,8 +28,17 @@ Algorithms
 ----------
 
 .. module:: asymmetric_jwt_auth.algorithms
+.. autofunction:: encode_jwt
+.. autofunction:: decode_jwt
 .. autoclass:: MLDSA65Algorithm
    :members:
+
+
+JWKS Key Lookup
+---------------
+
+.. module:: asymmetric_jwt_auth.jwks
+.. autofunction:: get_public_key
 
 
 Middleware
