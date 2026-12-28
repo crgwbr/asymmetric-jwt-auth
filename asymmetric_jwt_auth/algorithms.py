@@ -2,7 +2,7 @@
 ML-DSA-65 JWT signatures (RFC 9964), which PyJWT doesn't ship yet.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, Literal, overload
 import json
 
@@ -158,6 +158,13 @@ _CLAIM_CHECKS: Options = {**PyJWT().options, "verify_signature": False}
 def encode_jwt(payload: dict[str, object], key: bytes, algorithm: str, headers: dict[str, str]) -> str:
     """
     Sign a JWT with :func:`jwt.encode`, or with ML-DSA-65, which PyJWT doesn't know.
+
+    :param payload: the claims, as values ``json.dumps`` can write. Give times such as ``exp`` as Unix timestamps:
+        only the algorithms PyJWT signs with accept a ``datetime``.
+    :param key: the private key in PEM format, from its ``as_pem``.
+    :param algorithm: one of the ``allowed_algorithms`` of the key's public key.
+    :param headers: extra JOSE headers. Set ``kid`` to the public key's ``fingerprint`` if the verifier finds the key
+        through the JWKS view.
     """
     if algorithm != ML_DSA_65:
         return jwt.encode(payload=payload, key=key, algorithm=algorithm, headers=headers)
@@ -166,17 +173,35 @@ def encode_jwt(payload: dict[str, object], key: bytes, algorithm: str, headers: 
     return _mldsa65_jws.encode(payload_bytes, key=key, algorithm=algorithm, headers=headers)
 
 
-def decode_jwt(token: str, key: str, algorithms: list[str]) -> dict[str, Any]:
+def decode_jwt(
+    token: str,
+    key: str,
+    algorithms: list[str],
+    *,
+    audience: str | Collection[str] | None = None,
+    issuer: str | Collection[str] | None = None,
+    required_claims: Collection[str] = (),
+) -> dict[str, Any]:
     """
     Verify and decode a JWT with :func:`jwt.decode`, given the algorithms of one key. For an ML-DSA-65 key, the
     signature is checked here, then the registered claims exactly as :func:`jwt.decode` checks them.
 
+    Claims such as ``exp`` are only checked when the token has them, so list the ones it must have in
+    ``required_claims``.
+
+    :param key: the public key in PEM format, from its ``as_pem``.
+    :param algorithms: the key's ``allowed_algorithms``. Never build this from the token's own ``alg`` header, which
+        whoever made the token controls.
+    :param audience: the audience the token must be for, or several of which it must name at least one. When ``None``,
+        a token with an ``aud`` claim is refused.
+    :param issuer: the issuer the token must come from, or several of which it must name one. When ``None``, ``iss``
+        isn't checked.
+    :param required_claims: names of claims the token must have.
     :raises jwt.InvalidTokenError: if the token doesn't verify.
     """
-    payload: dict[str, Any]
-    if ML_DSA_65 not in algorithms:
-        payload = jwt.decode(token, key=key, algorithms=algorithms)
-        return payload
-    _mldsa65_jws.decode_complete(token, key=key, algorithms=algorithms)
-    payload = jwt.decode(token, options=_CLAIM_CHECKS)
+    options: Options = {"require": list(required_claims)}
+    if ML_DSA_65 in algorithms:
+        _mldsa65_jws.decode_complete(token, key=key, algorithms=algorithms)
+        options = {**_CLAIM_CHECKS, **options}
+    payload: dict[str, Any] = jwt.decode(token, key=key, algorithms=algorithms, options=options, audience=audience, issuer=issuer)
     return payload

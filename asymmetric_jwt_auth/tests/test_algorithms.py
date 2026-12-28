@@ -1,11 +1,22 @@
 from datetime import UTC, datetime, timedelta
 from unittest import mock
+import hmac
+import json
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import mldsa
 from django.test import SimpleTestCase
 from jwt.algorithms import Algorithm, get_default_algorithms
-from jwt.exceptions import InvalidKeyError, InvalidSignatureError, InvalidTokenError
+from jwt.exceptions import (
+    ExpiredSignatureError,
+    InvalidAlgorithmError,
+    InvalidAudienceError,
+    InvalidIssuerError,
+    InvalidKeyError,
+    InvalidSignatureError,
+    InvalidTokenError,
+    MissingRequiredClaimError,
+)
 from jwt.utils import base64url_decode, base64url_encode
 import jwt
 
@@ -118,7 +129,9 @@ class JWTTest(SimpleTestCase):
         self.assertEqual(token, jwt.encode(payload=self.payload, key=self.ed25519_key.as_pem, algorithm="EdDSA", headers={"kid": "a"}))
         with mock.patch.object(algorithms.jwt, "decode", wraps=jwt.decode) as decode:
             algorithms.decode_jwt(token, key=self.ed25519_key.public_key.as_pem.decode(), algorithms=["EdDSA"])
-        decode.assert_called_once_with(token, key=self.ed25519_key.public_key.as_pem.decode(), algorithms=["EdDSA"])
+        decode.assert_called_once_with(
+            token, key=self.ed25519_key.public_key.as_pem.decode(), algorithms=["EdDSA"], options={"require": []}, audience=None, issuer=None
+        )
 
     def test_leaves_pyjwt_global_algorithms_alone(self) -> None:
         def global_algorithms() -> dict[str, Algorithm]:
@@ -179,3 +192,91 @@ class MLDSA65JWTTest(SimpleTestCase):
                     self.decode(self.private_key, self.encode(self.private_key, payload))
         future = int((now + timedelta(minutes=1)).timestamp())
         self.assertEqual(self.decode(self.private_key, self.encode(self.private_key, {"exp": future})), {"exp": future})
+
+
+class StandardClaimsTest(SimpleTestCase):
+    audience = "https://auth.example.com/token"
+    required_claims = ("iss", "sub", "aud", "exp", "jti")
+    private_key: keys.FacadePrivateKey
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.private_key = cls.generate_key()
+        cls.public_key = cls.private_key.public_key
+
+    @classmethod
+    def generate_key(cls) -> keys.FacadePrivateKey:
+        return keys.RSAPrivateKey.generate()
+
+    def claims(self, **changes: object) -> dict[str, object]:
+        claims: dict[str, object] = {
+            "iss": "client-1",
+            "sub": "client-1",
+            "aud": self.audience,
+            "exp": int((datetime.now(tz=UTC) + timedelta(minutes=1)).timestamp()),
+            "jti": "yVJ0MVWhqPQ",
+        }
+        return {**claims, **changes}
+
+    def sign(self, claims: dict[str, object]) -> str:
+        return algorithms.encode_jwt(claims, key=self.private_key.as_pem, algorithm=self.public_key.allowed_algorithms[0], headers={})
+
+    def check(self, token: str, **kwargs: object) -> dict[str, object]:
+        expected: dict[str, object] = {"audience": self.audience, "issuer": "client-1", "required_claims": self.required_claims}
+        return algorithms.decode_jwt(token, key=self.public_key.as_pem.decode(), algorithms=self.public_key.allowed_algorithms, **{**expected, **kwargs})
+
+    def test_valid_token(self) -> None:
+        for aud in (self.audience, ["https://other.example.com", self.audience]):
+            with self.subTest(aud=aud):
+                claims = self.claims(aud=aud)
+                self.assertEqual(self.check(self.sign(claims)), claims)
+
+    def test_any_expected_audience_or_issuer_matches(self) -> None:
+        claims = self.claims()
+        checked = self.check(self.sign(claims), audience=["https://auth.example.com", self.audience], issuer=["client-0", "client-1"])
+        self.assertEqual(checked, claims)
+
+    def test_wrong_audience(self) -> None:
+        for aud in ("https://other.example.com", ["https://other.example.com"], self.audience + "/", {"a": 1}):
+            with self.subTest(aud=aud), self.assertRaises(InvalidAudienceError):
+                self.check(self.sign(self.claims(aud=aud)))
+
+    def test_no_expected_audience_matches_nothing(self) -> None:
+        for audience in (None, []):
+            with self.subTest(audience=audience), self.assertRaises(InvalidAudienceError):
+                self.check(self.sign(self.claims()), audience=audience)
+
+    def test_wrong_issuer(self) -> None:
+        for issuer in ("client-2", ["client-2"], []):
+            with self.subTest(issuer=issuer), self.assertRaises(InvalidIssuerError):
+                self.check(self.sign(self.claims()), issuer=issuer)
+
+    def test_missing_required_claim(self) -> None:
+        for name in self.required_claims:
+            claims = self.claims()
+            del claims[name]
+            with self.subTest(claim=name), self.assertRaises(MissingRequiredClaimError) as raised:
+                self.check(self.sign(claims))
+            self.assertEqual(raised.exception.claim, name)
+
+    def test_expired_token(self) -> None:
+        expired = int((datetime.now(tz=UTC) - timedelta(minutes=1)).timestamp())
+        with self.assertRaises(ExpiredSignatureError):
+            self.check(self.sign(self.claims(exp=expired)))
+
+    def test_header_cant_widen_the_keys_algorithms(self) -> None:
+        payload = self.sign(self.claims()).split(".")[1]
+        for alg in ("none", "HS256", "PS256", "ES256"):
+            header = base64url_encode(json.dumps({"alg": alg, "typ": "JWT"}).encode()).decode()
+            # What an attacker who treats the public key as an HMAC secret would send
+            signature = hmac.digest(self.public_key.as_pem, f"{header}.{payload}".encode(), "sha256")
+            with self.subTest(alg=alg), self.assertRaises(InvalidAlgorithmError):
+                self.check(f"{header}.{payload}.{base64url_encode(signature).decode()}")
+
+
+@requires_mldsa65
+class MLDSA65StandardClaimsTest(StandardClaimsTest):
+    @classmethod
+    def generate_key(cls) -> keys.FacadePrivateKey:
+        return keys.MLDSA65PrivateKey.generate()
